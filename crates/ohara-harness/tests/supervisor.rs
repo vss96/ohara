@@ -1,0 +1,653 @@
+//! Supervisor loop against a temp git repo (a tiny cargo crate for the
+//! end-to-end case), an in-memory `TaskStore` and scripted runtimes. Never a
+//! real agent CLI.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration as StdDuration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use ohara_core::task::decision::{
+    CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence,
+};
+use ohara_core::task::{
+    CostCents, Deadline, Outcome, Role, RuntimeName, StepRecord, StepState, TaskId, TaskRecord,
+    TaskState, TaskStore,
+};
+use ohara_harness::agent::roles::RoleRunner;
+use ohara_harness::agent::{AgentOutcome, AgentRequest, AgentRuntime, AgentStatus};
+use ohara_harness::config::{HarnessConfig, RoleMap, RuntimeKind, RuntimeSpec};
+use ohara_harness::contract::freeze::freeze;
+use ohara_harness::contract::{Budget, Contract, Script, ScriptKind};
+use ohara_harness::git::Git;
+use ohara_harness::supervisor::Supervisor;
+
+// ---------------------------------------------------------------- store
+
+#[derive(Default)]
+struct MemStore {
+    tasks: Mutex<Vec<TaskRecord>>,
+    steps: Mutex<Vec<StepRecord>>,
+    decisions: Mutex<Vec<DecisionRecord>>,
+}
+
+impl MemStore {
+    fn task(&self, id: &TaskId) -> TaskRecord {
+        self.tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == *id)
+            .cloned()
+            .unwrap()
+    }
+
+    fn edit_task(&self, id: &TaskId, f: impl FnOnce(&mut TaskRecord)) {
+        let mut tasks = self.tasks.lock().unwrap();
+        f(tasks.iter_mut().find(|t| t.id == *id).unwrap());
+    }
+
+    fn steps_of(&self, round: u32) -> Vec<StepRecord> {
+        let mut s: Vec<StepRecord> = self
+            .steps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.round == round)
+            .cloned()
+            .collect();
+        s.sort_by_key(|s| s.seq);
+        s
+    }
+
+    /// Propose a decision for the task's current round, as `propose_decision`
+    /// would.
+    fn propose(&self, id: &TaskId, question: &str) -> DecisionId {
+        let round = self.task(id).round;
+        let d = DecisionRecord {
+            id: DecisionId::new(),
+            task_id: *id,
+            round,
+            parent_ids: vec![],
+            question: question.into(),
+            options: vec!["a".into(), "b".into()],
+            chosen: "a".into(),
+            runner_up: Some("b".into()),
+            assumptions: vec![],
+            cost_if_wrong: CostIfWrong::Low,
+            checkpoint_sha: None,
+            evidence: Evidence {
+                script_results: vec![],
+                runtime: None,
+            },
+            state: DecisionState::Proposed,
+            rejected_reason: None,
+            human_verdict: None,
+            verdict_note: None,
+        };
+        let id = d.id;
+        self.decisions.lock().unwrap().push(d);
+        id
+    }
+
+    fn decision(&self, id: DecisionId) -> DecisionRecord {
+        self.decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+            .unwrap()
+    }
+}
+
+#[async_trait]
+impl TaskStore for MemStore {
+    async fn create_task(&self, t: &TaskRecord) -> ohara_core::Result<()> {
+        self.tasks.lock().unwrap().push(t.clone());
+        Ok(())
+    }
+    async fn update_task(&self, t: &TaskRecord) -> ohara_core::Result<()> {
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|x| x.id != t.id);
+        tasks.push(t.clone());
+        Ok(())
+    }
+    async fn get_task(&self, id: &TaskId) -> ohara_core::Result<Option<TaskRecord>> {
+        Ok(self
+            .tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == *id)
+            .cloned())
+    }
+    async fn list_tasks(&self) -> ohara_core::Result<Vec<TaskRecord>> {
+        Ok(self.tasks.lock().unwrap().clone())
+    }
+    async fn heartbeat(&self, id: &TaskId, at: DateTime<Utc>) -> ohara_core::Result<()> {
+        self.edit_task(id, |t| t.heartbeat_at = Some(at));
+        Ok(())
+    }
+    async fn record_step(&self, s: &StepRecord) -> ohara_core::Result<()> {
+        let mut steps = self.steps.lock().unwrap();
+        steps.retain(|x| (x.task_id, x.round, x.seq) != (s.task_id, s.round, s.seq));
+        steps.push(s.clone());
+        Ok(())
+    }
+    async fn list_steps(&self, id: &TaskId) -> ohara_core::Result<Vec<StepRecord>> {
+        let mut s: Vec<StepRecord> = self
+            .steps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.task_id == *id)
+            .cloned()
+            .collect();
+        s.sort_by_key(|s| (s.round, s.seq));
+        Ok(s)
+    }
+    async fn put_decision(&self, d: &DecisionRecord) -> ohara_core::Result<()> {
+        let mut ds = self.decisions.lock().unwrap();
+        match ds.iter_mut().find(|x| x.id == d.id) {
+            Some(slot) => *slot = d.clone(),
+            None => ds.push(d.clone()),
+        }
+        Ok(())
+    }
+    async fn list_decisions(&self, id: &TaskId) -> ohara_core::Result<Vec<DecisionRecord>> {
+        Ok(self
+            .decisions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|d| d.task_id == *id)
+            .cloned()
+            .collect())
+    }
+}
+
+// -------------------------------------------------------------- runtime
+
+type BoxFut = Pin<Box<dyn Future<Output = AgentOutcome> + Send>>;
+type Act = Box<dyn Fn(u32, AgentRequest) -> BoxFut + Send + Sync>;
+
+/// Runtime whose n-th call runs `act(n, req)`.
+struct Scripted {
+    name: RuntimeName,
+    act: Act,
+    calls: Mutex<Vec<AgentRequest>>,
+}
+
+impl Scripted {
+    fn new(act: impl Fn(u32, AgentRequest) -> BoxFut + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            name: RuntimeName("scripted".into()),
+            act: Box::new(act),
+            calls: Mutex::new(vec![]),
+        })
+    }
+
+    fn calls(&self) -> Vec<AgentRequest> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AgentRuntime for Scripted {
+    fn name(&self) -> &RuntimeName {
+        &self.name
+    }
+    async fn run(&self, req: AgentRequest) -> ohara_harness::Result<AgentOutcome> {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(req.clone());
+            calls.len() as u32 - 1
+        };
+        Ok((self.act)(n, req).await)
+    }
+}
+
+fn done(cost: Option<u64>) -> AgentOutcome {
+    AgentOutcome {
+        status: AgentStatus::Completed,
+        final_message: "done".into(),
+        cost: cost.map(CostCents),
+        exit_code: Some(0),
+    }
+}
+
+fn runner(rt: Arc<Scripted>) -> RoleRunner {
+    let spec = RuntimeSpec {
+        kind: RuntimeKind::ClaudeCode,
+        model: None,
+        command: None,
+        prompt: None,
+        done: None,
+    };
+    let cfg = HarnessConfig {
+        runtimes: BTreeMap::from([(rt.name.clone(), spec)]),
+        roles: RoleMap(BTreeMap::from([(Role::Builder, vec![rt.name.clone()])])),
+    };
+    RoleRunner::new(&cfg, move |_, _| rt.clone() as Arc<dyn AgentRuntime>).unwrap()
+}
+
+// -------------------------------------------------------------- fixture
+
+const FAILING_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(super::add(2, 2), 4);\n    }\n}\n";
+const FIXED_LIB: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {\n        assert_eq!(super::add(2, 2), 4);\n    }\n}\n";
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    worktree: PathBuf,
+    store: Arc<MemStore>,
+    task: TaskRecord,
+}
+
+impl Fx {
+    fn git(&self) -> Git {
+        Git::new(&self.worktree)
+    }
+
+    fn head(&self) -> String {
+        self.git().head().unwrap()
+    }
+
+    fn subjects(&self) -> Vec<String> {
+        self.git()
+            .run(&["log", "--format=%s"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn supervisor(&self, rt: Arc<Scripted>) -> Supervisor {
+        Supervisor::new(
+            self.store.clone() as Arc<dyn TaskStore>,
+            runner(rt),
+            self.git(),
+        )
+    }
+}
+
+fn sh(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// Contract script that passes once `done.txt` exists.
+fn done_check() -> Script {
+    Script {
+        name: "done".into(),
+        run: vec!["sh".into(), "-c".into(), "test -f done.txt".into()],
+        kind: ScriptKind::Check,
+        required_tests: vec![],
+        min_tests: None,
+        allow_test_removal: false,
+    }
+}
+
+fn cargo_tests() -> Script {
+    Script {
+        name: "tests".into(),
+        // Own target dir: the outer `cargo test` holds the shared one.
+        run: vec![
+            "cargo".into(),
+            "test".into(),
+            "--target-dir".into(),
+            "target".into(),
+        ],
+        kind: ScriptKind::Test,
+        required_tests: vec!["adds".into()],
+        min_tests: None,
+        allow_test_removal: false,
+    }
+}
+
+async fn setup(script: Script, deadline: DateTime<Utc>, ceiling: Option<u64>) -> Fx {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    sh(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/lib.rs"), FAILING_LIB).unwrap();
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(repo.join("protected.txt"), "keep\n").unwrap();
+    sh(&repo, &["add", "."]);
+    sh(&repo, &["commit", "-q", "-m", "init"]);
+    let base = Git::new(&repo).head().unwrap();
+
+    let id = TaskId::new();
+    let worktree = tmp
+        .path()
+        .join("tasks")
+        .join(id.to_string())
+        .join("worktree");
+    std::fs::create_dir_all(worktree.parent().unwrap()).unwrap();
+    let branch = format!("ohara/{}", id.to_string().to_lowercase());
+    Git::new(&repo)
+        .worktree_add(&worktree, &branch, &base)
+        .unwrap();
+    let contract = Contract {
+        outcome: "make add add".into(),
+        protected_paths: vec!["protected.txt".into()],
+        budget: Budget {
+            deadline: Deadline(deadline),
+            cost_ceiling_cents: None,
+        },
+        scripts: vec![script],
+        rubrics: vec![],
+    };
+    let hash = freeze(&Git::new(&worktree), &id, &contract).unwrap();
+    let task = TaskRecord {
+        id,
+        outcome: Outcome("make add add".into()),
+        workflow: "bug".into(),
+        repo_root: repo.clone(),
+        base_sha: base,
+        branch,
+        state: TaskState::Running,
+        deadline: Deadline(deadline),
+        cost_ceiling: ceiling.map(CostCents),
+        cost_spent: CostCents(0),
+        contract_hash: Some(hash),
+        heartbeat_at: Some(Utc::now()),
+        round: 0,
+        created_at: Utc::now(),
+        finished_at: None,
+        detail: None,
+    };
+    let store = Arc::new(MemStore::default());
+    store.create_task(&task).await.unwrap();
+    Fx {
+        _tmp: tmp,
+        worktree,
+        store,
+        task,
+    }
+}
+
+fn far() -> DateTime<Utc> {
+    Utc::now() + Duration::minutes(10)
+}
+
+fn write(req: &AgentRequest, file: &str, body: &str) {
+    std::fs::write(req.cwd.join(file), body).unwrap();
+}
+
+// ---------------------------------------------------------------- tests
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixes_failing_test_and_succeeds() {
+    let fx = setup(cargo_tests(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let proposed = Arc::new(Mutex::new(None));
+    let slot = proposed.clone();
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "src/lib.rs", FIXED_LIB);
+        *slot.lock().unwrap() = Some(store.propose(&id, "fix in place?"));
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    let task = fx.store.task(&id);
+    assert_eq!(task.state, TaskState::Succeeded);
+    assert_eq!(task.round, 1);
+    assert!(task.finished_at.is_some());
+    assert_eq!(rt.calls().len(), 1, "one round");
+    let prompt = &rt.calls()[0].prompt;
+    assert!(prompt.contains("make add add"), "{prompt}");
+    assert!(
+        prompt.contains("cargo"),
+        "contract is in the prompt: {prompt}"
+    );
+    assert!(prompt.contains("propose_decision"), "{prompt}");
+    assert_eq!(rt.calls()[0].deadline, fx.task.deadline);
+    assert!(rt.calls()[0].mcp_config.is_some());
+
+    assert_eq!(fx.subjects(), vec!["ohara: round 1", "init"]);
+    let head = fx.head();
+    let steps = fx.store.steps_of(1);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].role, Role::Builder);
+    assert_eq!(steps[0].state, StepState::Passed);
+    assert_eq!(steps[0].head_sha.as_deref(), Some(head.as_str()));
+    let d = fx.store.decision(proposed.lock().unwrap().unwrap());
+    assert_eq!(d.state, DecisionState::Settled);
+    assert_eq!(d.checkpoint_sha.as_deref(), Some(head.as_str()));
+    assert!(fx.git().status_porcelain().unwrap().trim().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deadline_kills_running_step_and_hands_back_last_checkpoint() {
+    let deadline = Utc::now() + Duration::seconds(3);
+    let fx = setup(done_check(), deadline, None).await;
+    let rt = Scripted::new(move |n, req| {
+        match n {
+            0 => write(&req, "notes.txt", "round one\n"),
+            _ => write(&req, "junk.txt", "unfinished\n"),
+        }
+        Box::pin(async move {
+            if n > 0 {
+                // Ignores its deadline: the supervisor must kill it.
+                std::future::pending::<()>().await;
+            }
+            done(None)
+        })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+    let returned_at = Utc::now();
+
+    assert_eq!(state, TaskState::TimedOut);
+    assert!(
+        returned_at < deadline + Duration::seconds(5),
+        "returned {returned_at}, deadline {deadline}"
+    );
+    let task = fx.store.task(&id);
+    assert_eq!(task.state, TaskState::TimedOut);
+    assert_eq!(task.detail.as_deref(), Some("deadline"));
+    let checkpoint = fx.store.steps_of(1)[0].head_sha.clone().unwrap();
+    assert_eq!(fx.head(), checkpoint, "hands back the round 1 checkpoint");
+    assert!(!fx.worktree.join("junk.txt").exists());
+    assert!(fx.worktree.join("notes.txt").exists());
+    let round2 = fx.store.steps_of(2);
+    assert_eq!(round2.len(), 1);
+    assert_eq!(round2[0].state, StepState::Aborted);
+    assert!(round2[0].finished_at.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_ceiling_stops_task() {
+    let fx = setup(done_check(), far(), Some(100)).await;
+    let rt = Scripted::new(move |n, req| {
+        write(&req, &format!("work{n}.txt"), "x\n");
+        Box::pin(async { done(Some(60)) })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::TimedOut);
+    let task = fx.store.task(&id);
+    assert_eq!(task.detail.as_deref(), Some("cost ceiling"));
+    assert_eq!(task.cost_spent, CostCents(120));
+    assert_eq!(rt.calls().len(), 2);
+    let second = &rt.calls()[1].prompt;
+    assert!(
+        second.contains("done") && second.contains("exited with"),
+        "round 2 sees round 1's failures: {second}"
+    );
+    let checkpoint = fx.store.steps_of(1)[0].head_sha.clone().unwrap();
+    assert_eq!(fx.head(), checkpoint);
+    assert!(
+        !fx.worktree.join("work1.txt").exists(),
+        "round 2 is discarded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guard_violation_resets_and_continues() {
+    let fx = setup(done_check(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let proposed = Arc::new(Mutex::new(None));
+    let slot = proposed.clone();
+    let rt = Scripted::new(move |n, req| {
+        match n {
+            0 => {
+                write(&req, "protected.txt", "tampered\n");
+                write(&req, "done.txt", "x\n");
+                *slot.lock().unwrap() = Some(store.propose(&id, "edit the protected file?"));
+            }
+            _ => write(&req, "done.txt", "x\n"),
+        }
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(rt.calls().len(), 2);
+    let d = fx.store.decision(proposed.lock().unwrap().unwrap());
+    assert_eq!(d.state, DecisionState::Rejected);
+    let reason = d.rejected_reason.unwrap();
+    assert!(reason.starts_with("guard: "), "{reason}");
+    assert!(reason.contains("protected.txt"), "{reason}");
+    assert_eq!(
+        std::fs::read_to_string(fx.worktree.join("protected.txt")).unwrap(),
+        "keep\n"
+    );
+    assert_eq!(fx.subjects(), vec!["ohara: round 2", "init"]);
+    assert_eq!(fx.store.steps_of(1)[0].head_sha, None);
+    assert_eq!(fx.store.task(&id).round, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_after_crash_restarts_from_last_checkpoint() {
+    let fx = setup(done_check(), far(), None).await;
+    let id = fx.task.id;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let first = Scripted::new(move |n, req| {
+        let signal = signal.clone();
+        match n {
+            0 => write(&req, "notes.txt", "round one\n"),
+            _ => write(&req, "junk.txt", "half done\n"),
+        }
+        Box::pin(async move {
+            if n > 0 {
+                signal.notify_one();
+                std::future::pending::<()>().await;
+            }
+            done(None)
+        })
+    });
+    let crashed = fx.supervisor(first.clone());
+    tokio::select! {
+        _ = crashed.run(&id) => panic!("run should still be in round 2"),
+        _ = entered.notified() => {}
+    }
+    drop(crashed);
+    let round1_head = fx.store.steps_of(1)[0].head_sha.clone().unwrap();
+    assert_eq!(fx.store.steps_of(2)[0].state, StepState::Running);
+
+    let second = Scripted::new(move |_, req| {
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(second.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(first.calls().len(), 2);
+    assert_eq!(second.calls().len(), 1, "round 1 is not re-run");
+    assert!(
+        second.calls()[0]
+            .transcript
+            .to_string_lossy()
+            .contains("round-3"),
+        "{:?}",
+        second.calls()[0].transcript
+    );
+    assert_eq!(fx.store.steps_of(2)[0].state, StepState::Aborted);
+    assert_eq!(
+        fx.store.steps_of(1)[0].head_sha.as_deref(),
+        Some(round1_head.as_str())
+    );
+    assert_eq!(
+        fx.subjects(),
+        vec!["ohara: round 3", "ohara: round 1", "init"]
+    );
+    assert!(!fx.worktree.join("junk.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_between_phases_hands_back() {
+    let fx = setup(done_check(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "done.txt", "x\n");
+        // `ohara task stop` lands while the builder runs.
+        store.edit_task(&id, |t| t.state = TaskState::Stopped);
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Stopped);
+    assert_eq!(rt.calls().len(), 1);
+    let task = fx.store.task(&id);
+    assert_eq!(task.state, TaskState::Stopped);
+    assert!(task.finished_at.is_some());
+    assert_eq!(fx.head(), fx.task.base_sha, "nothing committed");
+    assert!(
+        !fx.worktree.join("done.txt").exists(),
+        "round work discarded"
+    );
+    assert_eq!(fx.subjects(), vec!["init"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heartbeat_updates_while_running() {
+    let fx = setup(done_check(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let seen: Arc<Mutex<Vec<DateTime<Utc>>>> = Arc::default();
+    let samples = seen.clone();
+    let rt = Scripted::new(move |_, req| {
+        let (store, samples) = (store.clone(), samples.clone());
+        Box::pin(async move {
+            for _ in 0..12 {
+                tokio::time::sleep(StdDuration::from_millis(50)).await;
+                if let Some(at) = store.task(&id).heartbeat_at {
+                    samples.lock().unwrap().push(at);
+                }
+            }
+            write(&req, "done.txt", "x\n");
+            done(None)
+        })
+    });
+    let state = fx
+        .supervisor(rt)
+        .with_heartbeat_every(StdDuration::from_millis(50))
+        .run(&id)
+        .await
+        .unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    let mut distinct = seen.lock().unwrap().clone();
+    distinct.dedup();
+    assert!(distinct.len() >= 3, "heartbeats seen: {distinct:?}");
+    assert!(distinct.windows(2).all(|w| w[0] < w[1]));
+}
