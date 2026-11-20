@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, CreateOpts};
+use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
 use ohara_core::task::decision::DecisionRecord;
@@ -208,6 +209,11 @@ fn clap_surface() {
     assert_eq!(create.outcome.as_deref(), Some("ship it"));
     assert!(create.command.is_none());
     assert!(parse_task(&["x", "--for", "1h", "--until", "23:59"]).is_err());
+    let stop = parse_task(&["stop", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).unwrap();
+    assert!(matches!(stop.command, Some(TaskCmd::Stop { .. })));
+    let resume = parse_task(&["resume", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).unwrap();
+    assert!(matches!(resume.command, Some(TaskCmd::Resume { .. })));
+    assert!(parse_task(&["stop"]).is_err(), "stop needs an id");
     let none = parse_task(&["x"]).unwrap();
     let err = resolve_budget(&none, Utc::now()).unwrap_err();
     assert!(err.to_string().contains("--for"), "{err}");
@@ -579,4 +585,74 @@ async fn edit_replaces_contract_and_reprompts_on_invalid() {
     .unwrap();
     assert_eq!(c.outcome, "edited outcome");
     assert_eq!(calls, 2);
+}
+
+async fn approved(env: &Env, at: DateTime<Utc>) -> TaskRecord {
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(env, Budget::For(Duration::hours(1))),
+        at,
+    )
+    .await
+    .unwrap();
+    approve(&env.store, &t.id, at, None).await.unwrap()
+}
+
+#[tokio::test]
+async fn stop_marks_task_stopped_and_refuses_finished_tasks() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    let stopped = stop(&env.store, &t.id, Utc::now()).await.unwrap();
+    assert_eq!(stopped.state, TaskState::Stopped);
+    assert!(stopped.finished_at.is_some());
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped);
+    let err = stop(&env.store, &t.id, Utc::now()).await.unwrap_err();
+    assert!(err.to_string().contains("already stopped"), "{err}");
+}
+
+#[tokio::test]
+async fn resume_needs_an_interrupted_or_stopped_task() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    let err = prepare_resume(&env.store, &t.id, now).await.unwrap_err();
+    assert!(err.to_string().contains("supervisor is alive"), "{err}");
+
+    // Two minutes without a heartbeat: interrupted, so it resumes.
+    let later = now + Duration::seconds(120);
+    let resumed = prepare_resume(&env.store, &t.id, later).await.unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
+    assert_eq!(resumed.heartbeat_at, Some(later));
+
+    stop(&env.store, &t.id, later).await.unwrap();
+    let resumed = prepare_resume(&env.store, &t.id, later).await.unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
+    assert_eq!(resumed.finished_at, None);
+
+    stop(&env.store, &t.id, later).await.unwrap();
+    let past_deadline = resumed.deadline.0 + Duration::seconds(1);
+    let err = prepare_resume(&env.store, &t.id, past_deadline)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("deadline"), "{err}");
+}
+
+#[tokio::test]
+async fn supervising_a_stopped_task_hands_back_without_building() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    stop(&env.store, &t.id, Utc::now()).await.unwrap();
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    // `runner()` scripts only the contract role: a build attempt would fail.
+    let done = supervise(store, runner(), &t.id, &mut out).await.unwrap();
+    assert_eq!(done.state, TaskState::Stopped);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("stopped"), "{text}");
+    assert!(text.contains(&t.branch), "{text}");
 }

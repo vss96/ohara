@@ -1,11 +1,13 @@
 //! `ohara task`: run an outcome-driven harness task (plan-34, phase 1).
 //!
 //! `ohara task "<outcome>" --for 2h` drafts a contract in the task's own
-//! worktree and asks for approval; `approve`, `list` and `show` manage tasks
-//! afterwards. Supervision (`stop`, `resume`, `review`) lands in later tasks.
+//! worktree and asks for approval; once approved, the supervisor runs the
+//! task in the foreground. `stop`, `resume`, `list` and `show` manage tasks
+//! afterwards. `review` lands in a later task.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use approve::SANDBOX_WARNING;
@@ -23,6 +25,8 @@ pub mod approve;
 pub mod clock;
 /// `ohara task "<outcome>"`.
 pub mod create;
+/// Foreground supervision, `stop` and `resume`.
+pub mod supervise;
 /// `ohara task list` / `show`.
 pub mod view;
 
@@ -65,6 +69,16 @@ pub enum TaskCmd {
         /// Edit the contract in `$EDITOR` before approving.
         #[arg(long)]
         edit: bool,
+    },
+    /// Stop a task; its supervisor hands back at the last checkpoint.
+    Stop {
+        /// Task id.
+        id: String,
+    },
+    /// Resume an interrupted or stopped task from its last checkpoint.
+    Resume {
+        /// Task id.
+        id: String,
     },
     /// List tasks.
     List {
@@ -204,23 +218,53 @@ async fn get(store: &SqliteTaskStore, id: &str) -> Result<ohara_core::task::Task
         .with_context(|| format!("no task {id}"))
 }
 
+fn config_runner() -> Result<RoleRunner> {
+    Ok(runner_from_config(&HarnessConfig::load_default()?)?)
+}
+
+/// Run the supervisor in the foreground when `task` is running.
+async fn supervise_if_running(
+    store: Arc<SqliteTaskStore>,
+    task: &ohara_core::task::TaskRecord,
+) -> Result<()> {
+    if task.state != ohara_core::task::TaskState::Running {
+        return Ok(());
+    }
+    let mut out = std::io::stdout();
+    supervise::supervise(store, config_runner()?, &task.id, &mut out)
+        .await
+        .map(|_| ())
+}
+
 /// Entry point for `ohara task`.
 pub async fn run(args: Args) -> Result<()> {
-    let store = SqliteTaskStore::open_default().await?;
+    let store = Arc::new(SqliteTaskStore::open_default().await?);
     let now = Utc::now();
     match args.command {
         None => {
-            let runner = runner_from_config(&HarnessConfig::load_default()?)?;
+            let runner = config_runner()?;
             let mut out = std::io::stdout();
-            create_flow(&store, &runner, args, now, &mut out, &mut stdin_ask)
-                .await
-                .map(|_| ())
+            let t = create_flow(&*store, &runner, args, now, &mut out, &mut stdin_ask).await?;
+            supervise_if_running(store, &t).await
         }
         Some(TaskCmd::Approve { id, edit }) => {
             let id: TaskId = id.parse()?;
-            approve_and_report(&store, &id, edit, &mut std::io::stdout())
-                .await
-                .map(|_| ())
+            let t = approve_and_report(&*store, &id, edit, &mut std::io::stdout()).await?;
+            supervise_if_running(store, &t).await
+        }
+        Some(TaskCmd::Stop { id }) => {
+            let id: TaskId = id.parse()?;
+            let t = supervise::stop(&*store, &id, now).await?;
+            println!(
+                "task {} stopped; its supervisor hands back at the last checkpoint",
+                t.id
+            );
+            Ok(())
+        }
+        Some(TaskCmd::Resume { id }) => {
+            let id: TaskId = id.parse()?;
+            let t = supervise::prepare_resume(&*store, &id, now).await?;
+            supervise_if_running(store, &t).await
         }
         Some(TaskCmd::List { json }) => {
             let tasks = store.list_tasks().await?;
