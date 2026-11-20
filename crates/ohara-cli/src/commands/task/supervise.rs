@@ -11,7 +11,7 @@ use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::git::Git;
 use ohara_harness::supervisor::Supervisor;
 
-use super::view::display_state;
+use super::view::heartbeat_is_fresh;
 use super::worktree_path;
 
 async fn get(store: &dyn TaskStore, id: &TaskId) -> Result<TaskRecord> {
@@ -74,22 +74,26 @@ pub async fn stop(store: &dyn TaskStore, id: &TaskId, now: DateTime<Utc>) -> Res
     get(store, id).await
 }
 
-/// Make `id` resumable: an `interrupted` task (running, heartbeat stale) or
-/// a stopped one whose deadline is still ahead. A task whose supervisor is
-/// still heartbeating is refused.
+/// Make `id` resumable: a running or stopped task whose deadline is still
+/// ahead and whose heartbeat is stale or cleared. A task whose supervisor is
+/// still heartbeating is refused, whatever its state.
 pub async fn prepare_resume(
     store: &dyn TaskStore,
     id: &TaskId,
     now: DateTime<Utc>,
 ) -> Result<TaskRecord> {
     let task = get(store, id).await?;
-    match (task.state, display_state(&task, now)) {
-        (TaskState::Running, "interrupted") => {}
-        (TaskState::Running, _) => bail!(
-            "task {id} is running and its supervisor is alive; stop it first: ohara task stop {id}"
-        ),
-        (TaskState::Stopped, _) => {}
-        (other, _) => bail!(
+    // Whatever the state, a fresh heartbeat means a supervisor may still be
+    // working in the worktree (a stopped one notices only between phases).
+    if let Some(at) = task.heartbeat_at.filter(|_| heartbeat_is_fresh(&task, now)) {
+        bail!(
+            "task {id}'s supervisor is alive (heartbeat {}s ago); wait for it to hand back, or stop it: ohara task stop {id}",
+            (now - at).num_seconds()
+        );
+    }
+    match task.state {
+        TaskState::Running | TaskState::Stopped => {}
+        other => bail!(
             "task {id} is {}; only interrupted or stopped tasks resume",
             other.as_str()
         ),
