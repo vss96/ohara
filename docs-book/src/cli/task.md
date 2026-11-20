@@ -1,8 +1,8 @@
 # `ohara task`
 
 Hand an outcome to agents, bounded by a time budget and a contract you
-approve first. Phase 1 covers creating, approving, listing and showing
-tasks.
+approve first. Phase 1 covers creating, approving, running, stopping,
+resuming, listing and showing tasks.
 
 > **Phase 1: agents run with your permissions; no sandbox.** They work in
 > a private git worktree, never in your checkout, but they are not
@@ -13,6 +13,8 @@ tasks.
 ```
 ohara task "<outcome>" (--for <DURATION> | --until <TIME>) [--workflow <NAME>] [--repo <PATH>] [--detach]
 ohara task approve <ID> [--edit]
+ohara task stop <ID>
+ohara task resume <ID>
 ohara task list [--json]
 ohara task show <ID> [--json]
 ```
@@ -59,9 +61,48 @@ refuses to run when `$OHARA_HOME` is inside the repository, and warns if
 the checkout has uncommitted changes (they are not part of the task's
 starting point).
 
+## Running
+
+Approving starts the supervisor in the foreground (run
+`ohara task resume <ID> &` to background it). It works in rounds, each
+starting from the last checkpoint on the task branch:
+
+1. **Build.** The configured builder agent gets the outcome, the frozen
+   contract (read-only), what failed at the last check (head and tail of
+   each failing script's log, 40 lines each) and the decisions settled so
+   far, and is asked to record each choice the contract did not force with
+   `propose_decision`.
+2. **Guard.** Changes to protected paths or the contract, or weakened tests,
+   discard the round: the worktree is reset to the checkpoint and the
+   round's decisions are rejected (`guard: …`).
+3. **Commit.** The work becomes the checkpoint commit `ohara: round <n>`.
+   A worktree that is not clean afterwards, or files hidden from git with
+   `skip-worktree`/`assume-unchanged`, also discard the round.
+4. **Check.** The contract's scripts run against the checkpoint and the
+   round's decisions are settled with their results. When every script
+   passes the task `succeeded`; otherwise the next round starts.
+
+The task ends `timed_out` when its deadline passes (detail `deadline`; a
+builder still running then is killed) or when reported agent cost reaches
+the contract's cost ceiling (detail `cost ceiling`). Either way the branch
+is left at the last checkpoint and any unfinished round is discarded.
+
+The supervisor writes a heartbeat every 10 seconds while it runs.
+
+## Stop and resume
+
+`ohara task stop <ID>` marks the task `stopped`. A running supervisor
+notices between phases, discards the unfinished round and hands back at
+the last checkpoint.
+
+`ohara task resume <ID>` continues an `interrupted` task (its supervisor
+died) or a `stopped` one whose deadline has not passed. It resets the
+worktree to the newest checkpoint, marks steps the dead supervisor left
+running as aborted, and starts a new round; completed rounds are never
+re-run. It refuses a task whose supervisor is still heartbeating.
+
 ## List and show
 
 `list` and `show` read the task log. A `running` task whose heartbeat is
-older than 60 seconds is shown as `interrupted`. Until the supervisor
-lands (next PR), no process runs approved tasks, so they show
-`interrupted` a minute after approval.
+older than 60 seconds is shown as `interrupted`: its supervisor is gone,
+and `ohara task resume <ID>` picks it up.
