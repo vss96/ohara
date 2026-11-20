@@ -4,7 +4,9 @@ use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use ohara_core::task::{ContractHash, Deadline, TaskId, TaskRecord, TaskState, TaskStore};
+use ohara_core::task::{
+    ContractHash, Deadline, StateChange, TaskId, TaskRecord, TaskState, TaskStore,
+};
 use ohara_harness::contract::freeze::{freeze, load_frozen};
 use ohara_harness::contract::Contract;
 use ohara_harness::git::Git;
@@ -198,14 +200,30 @@ pub async fn approve(
     let frozen =
         blocking(move || freeze_or_recover(&Git::new(&worktree), &task_id, &contract)).await?;
 
-    let running = TaskRecord {
-        state: TaskState::Running,
+    // Record the approval while still awaiting it, then move to Running by
+    // compare-and-set so a concurrent `stop` is never overwritten.
+    let approved = TaskRecord {
         deadline: frozen.budget.deadline,
         contract_hash: Some(frozen.hash()),
-        heartbeat_at: Some(now),
         detail: note,
         ..task
     };
-    store.update_task(&running).await?;
-    Ok(running)
+    store.update_task(&approved).await?;
+    let start = StateChange {
+        to: TaskState::Running,
+        finished_at: None,
+        detail: None,
+        heartbeat_at: Some(now),
+    };
+    if !store
+        .set_state_if(id, &[TaskState::AwaitingApproval], &start)
+        .await?
+    {
+        bail!("task {id} changed state during approval");
+    }
+    Ok(TaskRecord {
+        state: TaskState::Running,
+        heartbeat_at: Some(now),
+        ..approved
+    })
 }

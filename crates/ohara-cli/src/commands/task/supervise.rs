@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use ohara_core::task::{TaskId, TaskRecord, TaskState, TaskStore};
+use ohara_core::task::{StateChange, TaskId, TaskRecord, TaskState, TaskStore};
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::git::Git;
 use ohara_harness::supervisor::Supervisor;
@@ -56,18 +56,22 @@ pub async fn supervise(
 /// `ohara task stop`: mark the task `Stopped`. A running supervisor sees it
 /// between phases, discards the unfinished round and hands back.
 pub async fn stop(store: &dyn TaskStore, id: &TaskId, now: DateTime<Utc>) -> Result<TaskRecord> {
-    let task = get(store, id).await?;
-    match task.state {
-        TaskState::Running | TaskState::AwaitingApproval | TaskState::Drafting => {}
-        other => bail!("task {id} is already {}", other.as_str()),
-    }
-    let stopped = TaskRecord {
-        state: TaskState::Stopped,
+    let change = StateChange {
+        to: TaskState::Stopped,
         finished_at: Some(now),
-        ..task
+        detail: None,
+        heartbeat_at: None,
     };
-    store.update_task(&stopped).await?;
-    Ok(stopped)
+    let stoppable = [
+        TaskState::Running,
+        TaskState::AwaitingApproval,
+        TaskState::Drafting,
+    ];
+    if !store.set_state_if(id, &stoppable, &change).await? {
+        let task = get(store, id).await?;
+        bail!("task {id} is already {}", task.state.as_str());
+    }
+    get(store, id).await
 }
 
 /// Make `id` resumable: an `interrupted` task (running, heartbeat stale) or
@@ -96,12 +100,19 @@ pub async fn prepare_resume(
             task.deadline.0.to_rfc3339()
         );
     }
-    let resumed = TaskRecord {
+    let change = StateChange {
+        to: TaskState::Running,
+        finished_at: None,
+        detail: None,
+        heartbeat_at: Some(now),
+    };
+    if !store.set_state_if(id, &[task.state], &change).await? {
+        bail!("task {id} changed state while resuming; try again");
+    }
+    Ok(TaskRecord {
         state: TaskState::Running,
         heartbeat_at: Some(now),
         finished_at: None,
         ..task
-    };
-    store.update_task(&resumed).await?;
-    Ok(resumed)
+    })
 }

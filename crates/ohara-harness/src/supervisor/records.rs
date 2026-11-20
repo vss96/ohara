@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use ohara_core::task::decision::{DecisionRecord, DecisionState};
-use ohara_core::task::{StepRecord, StepState, TaskId, TaskRecord};
+use ohara_core::task::{StateChange, StepRecord, StepState, TaskId, TaskRecord, TaskState};
 
 use super::Supervisor;
 use crate::error::{Error, Result};
@@ -16,18 +16,46 @@ impl Supervisor {
             .ok_or_else(|| Error::Runtime(format!("no task {id}")))
     }
 
-    /// Read the latest task, apply `f`, write it back. Always starts from
-    /// the stored row so fields written by others (a `stop`, the heartbeat)
-    /// are not overwritten with stale values.
-    pub(super) async fn mutate(
+    /// Move a `Running` task to the terminal state `to` (compare-and-set). If
+    /// something else (a `stop`) changed the state first, that state is
+    /// kept. Returns the state the task ends in.
+    pub(super) async fn finish(
         &self,
         id: &TaskId,
-        f: impl FnOnce(&mut TaskRecord),
-    ) -> Result<TaskRecord> {
-        let mut task = self.task(id).await?;
-        f(&mut task);
-        self.store.update_task(&task).await?;
-        Ok(task)
+        to: TaskState,
+        detail: Option<String>,
+    ) -> Result<TaskState> {
+        let change = StateChange {
+            to,
+            finished_at: Some(Utc::now()),
+            detail,
+            heartbeat_at: None,
+        };
+        if self
+            .store
+            .set_state_if(id, &[TaskState::Running], &change)
+            .await?
+        {
+            return Ok(to);
+        }
+        Ok(self.task(id).await?.state)
+    }
+
+    /// Give a task that something else halted (in `state`) a
+    /// `finished_at`, if it has none, without changing its state.
+    pub(super) async fn stamp_finished(&self, id: &TaskId, state: TaskState) -> Result<TaskState> {
+        let task = self.task(id).await?;
+        if task.state != state || task.finished_at.is_some() {
+            return Ok(task.state);
+        }
+        let change = StateChange {
+            to: state,
+            finished_at: Some(Utc::now()),
+            detail: None,
+            heartbeat_at: None,
+        };
+        self.store.set_state_if(id, &[state], &change).await?;
+        Ok(state)
     }
 
     /// Reject every `Proposed` decision of the task matching `which`.

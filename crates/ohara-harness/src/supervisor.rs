@@ -185,7 +185,7 @@ impl Supervisor {
             .parent()
             .ok_or_else(|| Error::Config("task worktree has no parent directory".into()))?
             .to_path_buf();
-        let _heartbeat = Heartbeat::start(self.store.clone(), *id, self.heartbeat_every);
+        let heartbeat = Heartbeat::start(self.store.clone(), *id, self.heartbeat_every);
         let (round, checkpoint) = self.prepare(&task).await?;
         let mut run = Run {
             id: *id,
@@ -203,7 +203,11 @@ impl Supervisor {
         };
         tracing::info!(task = %id, round, checkpoint = %run.checkpoint, "supervisor starting");
         let end = self.drive(&mut run).await?;
-        self.hand_back(&run, end).await
+        let state = self.hand_back(&run, end).await?;
+        // No supervisor runs the task any more: `resume` may start at once.
+        heartbeat.stop().await;
+        self.store.clear_heartbeat(id).await?;
+        Ok(state)
     }
 
     /// The round loop. Stop and the clock are checked before every phase but
@@ -252,30 +256,21 @@ impl Supervisor {
         blocking(move || reset_to(&git, &sha)).await?;
         let reason = format!("round abandoned: {}", end.reason());
         self.reject_proposed(&run.id, |_| true, &reason).await?;
-        let now = Utc::now();
-        let task = self
-            .mutate(&run.id, |t| {
-                match &end {
-                    End::Succeeded => t.state = TaskState::Succeeded,
-                    End::TimedOut(why) => {
-                        t.state = TaskState::TimedOut;
-                        t.detail = Some((*why).to_string());
-                    }
-                    End::Aborted(why) => {
-                        t.state = TaskState::Aborted;
-                        t.detail = Some(why.clone());
-                    }
-                    End::Halted(_) => {}
-                }
-                t.finished_at = t.finished_at.or(Some(now));
-            })
-            .await?;
+        let state = match end {
+            End::Succeeded => self.finish(&run.id, TaskState::Succeeded, None).await?,
+            End::TimedOut(why) => {
+                self.finish(&run.id, TaskState::TimedOut, Some(why.to_string()))
+                    .await?
+            }
+            End::Aborted(why) => self.finish(&run.id, TaskState::Aborted, Some(why)).await?,
+            End::Halted(state) => self.stamp_finished(&run.id, state).await?,
+        };
         tracing::info!(
             task = %run.id,
-            state = task.state.as_str(),
+            state = state.as_str(),
             checkpoint = %run.checkpoint,
             "handed back"
         );
-        Ok(task.state)
+        Ok(state)
     }
 }

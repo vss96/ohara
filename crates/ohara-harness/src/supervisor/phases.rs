@@ -73,7 +73,8 @@ impl Supervisor {
     /// its step marked `Aborted`.
     pub(super) async fn build(&self, run: &mut Run) -> Result<Next> {
         let round = run.round;
-        let task = self.mutate(&run.id, |t| t.round = round).await?;
+        self.store.set_round(&run.id, round).await?;
+        let task = self.task(&run.id).await?;
         let decisions = self.store.list_decisions(&run.id).await?;
         let prompt = prompt::builder(
             &task.outcome.0,
@@ -161,10 +162,7 @@ impl Supervisor {
             .filter_map(|s| s.cost.map(|c| c.0))
             .sum();
         if spent > 0 {
-            self.mutate(&run.id, |t| {
-                t.cost_spent = CostCents(t.cost_spent.0.saturating_add(spent))
-            })
-            .await?;
+            self.store.add_cost(&run.id, CostCents(spent)).await?;
         }
         Ok(())
     }

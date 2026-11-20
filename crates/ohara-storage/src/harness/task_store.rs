@@ -250,24 +250,69 @@ impl TaskStore for SqliteTaskStore {
     }
     async fn set_state_if(
         &self,
-        _id: &TaskId,
-        _expected: &[TaskState],
-        _change: &StateChange,
+        id: &TaskId,
+        expected: &[TaskState],
+        change: &StateChange,
     ) -> Result<bool> {
-        Err(OhraError::Storage("set_state_if: not implemented".into()))
+        if expected.is_empty() {
+            return Ok(false);
+        }
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            id.to_string().into(),
+            enum_str(&change.to)
+                .map_err(|e| OhraError::Storage(e.to_string()))?
+                .into(),
+            change.finished_at.map(to_ms).into(),
+            change.detail.clone().into(),
+            change.heartbeat_at.map(to_ms).into(),
+        ];
+        for state in expected {
+            values.push(
+                enum_str(state)
+                    .map_err(|e| OhraError::Storage(e.to_string()))?
+                    .into(),
+            );
+        }
+        let marks: Vec<String> = (6..values.len() + 1).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "UPDATE task SET state=?2, finished_ms=?3, detail=COALESCE(?4, detail), \
+             heartbeat_ms=COALESCE(?5, heartbeat_ms) WHERE id=?1 AND state IN ({})",
+            marks.join(",")
+        );
+        self.write(move |tx| Ok(tx.execute(&sql, rusqlite::params_from_iter(values))? == 1))
+            .await
     }
 
-    async fn add_cost(&self, _id: &TaskId, _delta: CostCents) -> Result<()> {
-        Err(OhraError::Storage("add_cost: not implemented".into()))
+    async fn add_cost(&self, id: &TaskId, delta: CostCents) -> Result<()> {
+        let (id, delta) = (
+            id.to_string(),
+            cents(delta).map_err(|e| OhraError::Storage(e.to_string()))?,
+        );
+        self.write(move |tx| {
+            let n = tx.execute(
+                "UPDATE task SET cost_spent=cost_spent+?2 WHERE id=?1",
+                params![id, delta],
+            )?;
+            expect_one(n, "task")
+        })
+        .await
     }
 
-    async fn set_round(&self, _id: &TaskId, _round: u32) -> Result<()> {
-        Err(OhraError::Storage("set_round: not implemented".into()))
+    async fn set_round(&self, id: &TaskId, round: u32) -> Result<()> {
+        let id = id.to_string();
+        self.write(move |tx| {
+            let n = tx.execute("UPDATE task SET round=?2 WHERE id=?1", params![id, round])?;
+            expect_one(n, "task")
+        })
+        .await
     }
 
-    async fn clear_heartbeat(&self, _id: &TaskId) -> Result<()> {
-        Err(OhraError::Storage(
-            "clear_heartbeat: not implemented".into(),
-        ))
+    async fn clear_heartbeat(&self, id: &TaskId) -> Result<()> {
+        let id = id.to_string();
+        self.write(move |tx| {
+            let n = tx.execute("UPDATE task SET heartbeat_ms=NULL WHERE id=?1", params![id])?;
+            expect_one(n, "task")
+        })
+        .await
     }
 }

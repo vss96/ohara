@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ohara_core::task::{CostCents, Deadline, TaskId, TaskRecord, TaskStore};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::contract::Contract;
@@ -68,28 +69,55 @@ impl Clock {
     }
 }
 
-/// Writes the task heartbeat every interval until dropped.
-pub(super) struct Heartbeat(JoinHandle<()>);
+/// Writes the task heartbeat every interval until stopped or dropped.
+pub(super) struct Heartbeat {
+    task: Option<JoinHandle<()>>,
+    stop: Option<oneshot::Sender<()>>,
+}
 
 impl Heartbeat {
     /// Start beating now, then every `every`.
     pub(super) fn start(store: Arc<dyn TaskStore>, id: TaskId, every: Duration) -> Self {
-        Self(tokio::spawn(async move {
+        let (stop, mut stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = &mut stopped => return,
+                }
                 if let Err(e) = store.heartbeat(&id, Utc::now()).await {
                     tracing::warn!(task = %id, error = %e, "heartbeat write failed");
                 }
             }
-        }))
+        });
+        Self {
+            task: Some(task),
+            stop: Some(stop),
+        }
+    }
+
+    /// Stop beating and wait until no heartbeat write is in flight, so a
+    /// following `clear_heartbeat` cannot be overwritten.
+    pub(super) async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        if let Err(e) = task.await {
+            tracing::warn!(error = %e, "heartbeat task ended abnormally");
+        }
     }
 }
 
 impl Drop for Heartbeat {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
