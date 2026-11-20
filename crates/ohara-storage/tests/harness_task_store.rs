@@ -3,8 +3,8 @@ use ohara_core::task::decision::{
     Assumption, CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence, Verdict,
 };
 use ohara_core::task::{
-    ContractHash, CostCents, Deadline, Outcome, Role, RuntimeName, StepRecord, StepState, TaskId,
-    TaskRecord, TaskState, TaskStore,
+    ContractHash, CostCents, Deadline, Outcome, Role, RuntimeName, StateChange, StepRecord,
+    StepState, TaskId, TaskRecord, TaskState, TaskStore,
 };
 use ohara_storage::SqliteTaskStore;
 use std::path::PathBuf;
@@ -233,4 +233,101 @@ async fn concurrent_writers_do_not_fail_busy() {
         }
     };
     tokio::join!(run(a), run(b));
+}
+
+#[tokio::test]
+async fn set_state_if_applies_only_from_expected_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(&dir).await;
+    let mut t = task(1_000);
+    t.state = TaskState::Running;
+    t.heartbeat_at = Some(ts(2_000));
+    t.detail = Some("note".into());
+    s.create_task(&t).await.unwrap();
+
+    let stop = StateChange {
+        to: TaskState::Stopped,
+        finished_at: Some(ts(5_000)),
+        detail: None,
+        heartbeat_at: None,
+    };
+    assert!(s
+        .set_state_if(
+            &t.id,
+            &[TaskState::Running, TaskState::AwaitingApproval],
+            &stop
+        )
+        .await
+        .unwrap());
+    let got = s.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(got.state, TaskState::Stopped);
+    assert_eq!(got.finished_at, Some(ts(5_000)));
+    assert_eq!(got.detail.as_deref(), Some("note"), "None keeps detail");
+    assert_eq!(got.heartbeat_at, Some(ts(2_000)), "None keeps heartbeat");
+
+    // A supervisor finishing after the stop must not overwrite it.
+    let done = StateChange {
+        to: TaskState::Succeeded,
+        finished_at: Some(ts(6_000)),
+        detail: Some("x".into()),
+        heartbeat_at: None,
+    };
+    assert!(!s
+        .set_state_if(&t.id, &[TaskState::Running], &done)
+        .await
+        .unwrap());
+    assert_eq!(s.get_task(&t.id).await.unwrap().unwrap(), got);
+
+    let resume = StateChange {
+        to: TaskState::Running,
+        finished_at: None,
+        detail: Some("resumed".into()),
+        heartbeat_at: Some(ts(7_000)),
+    };
+    assert!(s
+        .set_state_if(&t.id, &[TaskState::Stopped], &resume)
+        .await
+        .unwrap());
+    let got = s.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(got.state, TaskState::Running);
+    assert_eq!(got.finished_at, None);
+    assert_eq!(got.detail.as_deref(), Some("resumed"));
+    assert_eq!(got.heartbeat_at, Some(ts(7_000)));
+    assert!(!s
+        .set_state_if(&TaskId::new(), &[TaskState::Running], &resume)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn column_scoped_writes_leave_other_columns_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(&dir).await;
+    let mut t = task(1_000);
+    t.state = TaskState::Running;
+    t.heartbeat_at = Some(ts(2_000));
+    s.create_task(&t).await.unwrap();
+    // A stop lands; then the supervisor's column writes must keep it.
+    s.set_state_if(
+        &t.id,
+        &[TaskState::Running],
+        &StateChange {
+            to: TaskState::Stopped,
+            finished_at: Some(ts(3_000)),
+            detail: None,
+            heartbeat_at: None,
+        },
+    )
+    .await
+    .unwrap();
+    s.add_cost(&t.id, CostCents(7)).await.unwrap();
+    s.add_cost(&t.id, CostCents(5)).await.unwrap();
+    s.set_round(&t.id, 4).await.unwrap();
+    s.clear_heartbeat(&t.id).await.unwrap();
+    let got = s.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(got.state, TaskState::Stopped);
+    assert_eq!(got.cost_spent, CostCents(12));
+    assert_eq!(got.round, 4);
+    assert_eq!(got.heartbeat_at, None);
+    assert!(s.set_round(&TaskId::new(), 1).await.is_err());
 }

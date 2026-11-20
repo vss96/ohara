@@ -16,8 +16,8 @@ use ohara_core::task::decision::{
     CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence,
 };
 use ohara_core::task::{
-    CostCents, Deadline, Outcome, Role, RuntimeName, StepRecord, StepState, TaskId, TaskRecord,
-    TaskState, TaskStore,
+    CostCents, Deadline, Outcome, Role, RuntimeName, StateChange, StepRecord, StepState, TaskId,
+    TaskRecord, TaskState, TaskStore,
 };
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::agent::{AgentOutcome, AgentRequest, AgentRuntime, AgentStatus};
@@ -34,6 +34,9 @@ struct MemStore {
     tasks: Mutex<Vec<TaskRecord>>,
     steps: Mutex<Vec<StepRecord>>,
     decisions: Mutex<Vec<DecisionRecord>>,
+    /// When set, the next `get_task` returns the row as it was and then a
+    /// `stop` lands: the reader holds a stale `Running` copy.
+    stop_after_next_read: std::sync::atomic::AtomicBool,
 }
 
 impl MemStore {
@@ -119,13 +122,20 @@ impl TaskStore for MemStore {
         Ok(())
     }
     async fn get_task(&self, id: &TaskId) -> ohara_core::Result<Option<TaskRecord>> {
-        Ok(self
+        let found = self
             .tasks
             .lock()
             .unwrap()
             .iter()
             .find(|t| t.id == *id)
-            .cloned())
+            .cloned();
+        if self
+            .stop_after_next_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.edit_task(id, |t| t.state = TaskState::Stopped);
+        }
+        Ok(found)
     }
     async fn list_tasks(&self) -> ohara_core::Result<Vec<TaskRecord>> {
         Ok(self.tasks.lock().unwrap().clone())
@@ -169,6 +179,41 @@ impl TaskStore for MemStore {
             .filter(|d| d.task_id == *id)
             .cloned()
             .collect())
+    }
+    async fn set_state_if(
+        &self,
+        id: &TaskId,
+        expected: &[TaskState],
+        change: &StateChange,
+    ) -> ohara_core::Result<bool> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let Some(t) = tasks
+            .iter_mut()
+            .find(|t| t.id == *id && expected.contains(&t.state))
+        else {
+            return Ok(false);
+        };
+        t.state = change.to;
+        t.finished_at = change.finished_at;
+        if let Some(d) = &change.detail {
+            t.detail = Some(d.clone());
+        }
+        if let Some(h) = change.heartbeat_at {
+            t.heartbeat_at = Some(h);
+        }
+        Ok(true)
+    }
+    async fn add_cost(&self, id: &TaskId, delta: CostCents) -> ohara_core::Result<()> {
+        self.edit_task(id, |t| t.cost_spent = CostCents(t.cost_spent.0 + delta.0));
+        Ok(())
+    }
+    async fn set_round(&self, id: &TaskId, round: u32) -> ohara_core::Result<()> {
+        self.edit_task(id, |t| t.round = round);
+        Ok(())
+    }
+    async fn clear_heartbeat(&self, id: &TaskId) -> ohara_core::Result<()> {
+        self.edit_task(id, |t| t.heartbeat_at = None);
+        Ok(())
     }
 }
 
@@ -682,4 +727,31 @@ async fn work_hidden_from_git_is_discarded() {
         "keep\n"
     );
     assert!(fx.git().hidden_files().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_landing_between_read_and_write_is_kept() {
+    let fx = setup(done_check(), far(), None).await;
+    let store = fx.store.clone();
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "done.txt", "x\n");
+        // The supervisor's next read sees `Running`; the stop lands right
+        // after it, before the supervisor's next write.
+        store
+            .stop_after_next_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { done(Some(5)) })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Stopped);
+    let task = fx.store.task(&id);
+    assert_eq!(task.state, TaskState::Stopped, "the stop is not reverted");
+    assert_eq!(task.cost_spent, CostCents(5));
+    assert_eq!(
+        fx.subjects(),
+        vec!["init"],
+        "nothing committed after the stop"
+    );
 }

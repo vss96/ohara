@@ -15,7 +15,9 @@ use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
 use ohara_core::task::decision::DecisionRecord;
-use ohara_core::task::{RuntimeName, StepRecord, TaskId, TaskRecord, TaskState, TaskStore};
+use ohara_core::task::{
+    CostCents, RuntimeName, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
+};
 use ohara_harness::agent::fake::FakeRuntime;
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::agent::{AgentOutcome, AgentStatus};
@@ -277,7 +279,7 @@ async fn approve_prints_frozen_contract_and_hash() {
     );
 }
 
-/// Fails the first `update_task` that moves a task to Running.
+/// Fails the first write that moves a task to Running.
 struct Flaky<'a> {
     inner: &'a SqliteTaskStore,
     armed: std::sync::atomic::AtomicBool,
@@ -315,6 +317,27 @@ impl TaskStore for Flaky<'_> {
     }
     async fn list_decisions(&self, id: &TaskId) -> ohara_core::Result<Vec<DecisionRecord>> {
         self.inner.list_decisions(id).await
+    }
+    async fn set_state_if(
+        &self,
+        id: &TaskId,
+        expected: &[TaskState],
+        change: &StateChange,
+    ) -> ohara_core::Result<bool> {
+        let running = change.to == TaskState::Running;
+        if running && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ohara_core::OhraError::Storage("injected failure".into()));
+        }
+        self.inner.set_state_if(id, expected, change).await
+    }
+    async fn add_cost(&self, id: &TaskId, delta: CostCents) -> ohara_core::Result<()> {
+        self.inner.add_cost(id, delta).await
+    }
+    async fn set_round(&self, id: &TaskId, round: u32) -> ohara_core::Result<()> {
+        self.inner.set_round(id, round).await
+    }
+    async fn clear_heartbeat(&self, id: &TaskId) -> ohara_core::Result<()> {
+        self.inner.clear_heartbeat(id).await
     }
 }
 

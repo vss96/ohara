@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool_sqlite::Pool;
 use ohara_core::task::decision::DecisionRecord;
-use ohara_core::task::{StepRecord, TaskId, TaskRecord, TaskStore};
+use ohara_core::task::{
+    CostCents, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
+};
 use ohara_core::{OhraError, Result};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::path::Path;
@@ -245,5 +247,27 @@ impl TaskStore for SqliteTaskStore {
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
+    }
+    async fn set_state_if(
+        &self,
+        _id: &TaskId,
+        _expected: &[TaskState],
+        _change: &StateChange,
+    ) -> Result<bool> {
+        Err(OhraError::Storage("set_state_if: not implemented".into()))
+    }
+
+    async fn add_cost(&self, _id: &TaskId, _delta: CostCents) -> Result<()> {
+        Err(OhraError::Storage("add_cost: not implemented".into()))
+    }
+
+    async fn set_round(&self, _id: &TaskId, _round: u32) -> Result<()> {
+        Err(OhraError::Storage("set_round: not implemented".into()))
+    }
+
+    async fn clear_heartbeat(&self, _id: &TaskId) -> Result<()> {
+        Err(OhraError::Storage(
+            "clear_heartbeat: not implemented".into(),
+        ))
     }
 }

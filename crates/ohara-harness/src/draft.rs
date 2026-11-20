@@ -293,6 +293,27 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TaskStore for MemStore {
+        async fn set_state_if(
+            &self,
+            _: &ohara_core::task::TaskId,
+            _: &[ohara_core::task::TaskState],
+            _: &ohara_core::task::StateChange,
+        ) -> ohara_core::Result<bool> {
+            Ok(true)
+        }
+        async fn add_cost(
+            &self,
+            _: &ohara_core::task::TaskId,
+            _: ohara_core::task::CostCents,
+        ) -> ohara_core::Result<()> {
+            Ok(())
+        }
+        async fn set_round(&self, _: &ohara_core::task::TaskId, _: u32) -> ohara_core::Result<()> {
+            Ok(())
+        }
+        async fn clear_heartbeat(&self, _: &ohara_core::task::TaskId) -> ohara_core::Result<()> {
+            Ok(())
+        }
         async fn create_task(&self, _t: &TaskRecord) -> CoreResult<()> {
             Ok(())
         }

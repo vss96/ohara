@@ -281,6 +281,35 @@ pub trait TaskStore: Send + Sync {
     /// Upsert on `id`.
     async fn put_decision(&self, d: &DecisionRecord) -> Result<()>;
     async fn list_decisions(&self, id: &TaskId) -> Result<Vec<DecisionRecord>>;
+    /// Compare-and-set the task's state: applied only when the stored state
+    /// is one of `expected`, touching only the columns in `change`. Returns
+    /// whether it applied. The only way supervisors and the CLI change a
+    /// running task's state, so a concurrent `stop` is never overwritten.
+    async fn set_state_if(
+        &self,
+        id: &TaskId,
+        expected: &[TaskState],
+        change: &StateChange,
+    ) -> Result<bool>;
+    /// Add `delta` to `cost_spent` (column-scoped).
+    async fn add_cost(&self, id: &TaskId, delta: CostCents) -> Result<()>;
+    /// Set the current round (column-scoped).
+    async fn set_round(&self, id: &TaskId, round: u32) -> Result<()>;
+    /// Clear the heartbeat: no supervisor is running the task any more.
+    async fn clear_heartbeat(&self, id: &TaskId) -> Result<()>;
+}
+
+/// The columns [`TaskStore::set_state_if`] writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateChange {
+    /// New state.
+    pub to: TaskState,
+    /// Written as given: `None` clears `finished_at`.
+    pub finished_at: Option<DateTime<Utc>>,
+    /// Written only when `Some`.
+    pub detail: Option<String>,
+    /// Written only when `Some`.
+    pub heartbeat_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]
