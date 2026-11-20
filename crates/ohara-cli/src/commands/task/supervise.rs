@@ -21,6 +21,17 @@ async fn get(store: &dyn TaskStore, id: &TaskId) -> Result<TaskRecord> {
         .with_context(|| format!("no task {id}"))
 }
 
+/// [`supervise`], but stop early when `cancel` resolves.
+pub async fn supervise_until(
+    store: Arc<dyn TaskStore>,
+    runner: RoleRunner,
+    id: &TaskId,
+    out: &mut dyn Write,
+    _cancel: impl std::future::Future<Output = ()>,
+) -> Result<TaskRecord> {
+    supervise(store, runner, id, out).await
+}
+
 /// Run the supervisor for `id` until it hands back, then report the result.
 pub async fn supervise(
     store: Arc<dyn TaskStore>,

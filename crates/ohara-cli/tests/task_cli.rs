@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, CreateOpts};
-use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise};
+use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise, supervise_until};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
 use ohara_core::task::decision::DecisionRecord;
@@ -703,4 +703,73 @@ async fn resume_refused_while_previous_supervisor_heartbeats() {
         .await
         .unwrap();
     assert_eq!(resumed.state, TaskState::Running);
+}
+
+/// Builder that signals it started, then never returns.
+struct Hang {
+    name: RuntimeName,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl ohara_harness::agent::AgentRuntime for Hang {
+    fn name(&self) -> &RuntimeName {
+        &self.name
+    }
+    async fn run(
+        &self,
+        _req: ohara_harness::agent::AgentRequest,
+    ) -> ohara_harness::Result<AgentOutcome> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+fn hanging_builder(entered: Arc<tokio::sync::Notify>) -> RoleRunner {
+    let name = RuntimeName("hang".into());
+    let spec = RuntimeSpec {
+        kind: RuntimeKind::Fake,
+        model: None,
+        command: None,
+        prompt: None,
+        done: None,
+    };
+    let cfg = HarnessConfig {
+        runtimes: BTreeMap::from([(name.clone(), spec)]),
+        roles: RoleMap(BTreeMap::from([(
+            ohara_core::task::Role::Builder,
+            vec![name.clone()],
+        )])),
+    };
+    let rt = Arc::new(Hang { name, entered });
+    RoleRunner::new(&cfg, move |_, _| {
+        rt.clone() as Arc<dyn ohara_harness::agent::AgentRuntime>
+    })
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_stops_the_foreground_supervisor() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancel = {
+        let entered = entered.clone();
+        async move { entered.notified().await }
+    };
+    let mut out = Vec::new();
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        supervise_until(store, hanging_builder(entered), &t.id, &mut out, cancel),
+    )
+    .await
+    .expect("cancel must end supervision")
+    .unwrap();
+    assert_eq!(done.state, TaskState::Stopped);
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped);
+    assert!(stored.finished_at.is_some());
+    assert_eq!(stored.heartbeat_at, None, "resumable at once");
 }

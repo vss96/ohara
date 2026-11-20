@@ -324,6 +324,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_run_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let argv = sh(&script);
+        let log = dir.path().join("t.log");
+        let run = run_streaming(&argv, None, dir.path(), far(), &log);
+        let ready = async {
+            while !pidfile.exists() || std::fs::read_to_string(&pidfile).unwrap().trim().is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = run => panic!("run should still be waiting"),
+            _ = ready => {}
+        }
+        // The run future is dropped here, as when a supervisor is cancelled.
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut gone = false;
+        for _ in 0..20 {
+            gone = !alive(&pid);
+            if gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid])
+            .status();
+        assert!(gone, "grandchild {pid} survived the dropped run");
+    }
+
+    #[tokio::test]
     async fn output_just_before_deadline_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("t.log");
