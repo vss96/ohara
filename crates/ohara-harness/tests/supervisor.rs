@@ -455,6 +455,7 @@ async fn fixes_failing_test_and_succeeds() {
     assert_eq!(task.state, TaskState::Succeeded);
     assert_eq!(task.round, 1);
     assert!(task.finished_at.is_some());
+    assert_eq!(task.heartbeat_at, None, "a clean exit clears the heartbeat");
     assert_eq!(rt.calls().len(), 1, "one round");
     let prompt = &rt.calls()[0].prompt;
     assert!(prompt.contains("make add add"), "{prompt}");

@@ -651,12 +651,14 @@ async fn resume_needs_an_interrupted_or_stopped_task() {
     assert_eq!(resumed.state, TaskState::Running);
     assert_eq!(resumed.heartbeat_at, Some(later));
 
+    // Stopped, and its supervisor's heartbeat has gone stale.
     stop(&env.store, &t.id, later).await.unwrap();
-    let resumed = prepare_resume(&env.store, &t.id, later).await.unwrap();
+    let much_later = later + Duration::seconds(120);
+    let resumed = prepare_resume(&env.store, &t.id, much_later).await.unwrap();
     assert_eq!(resumed.state, TaskState::Running);
     assert_eq!(resumed.finished_at, None);
 
-    stop(&env.store, &t.id, later).await.unwrap();
+    stop(&env.store, &t.id, much_later).await.unwrap();
     let past_deadline = resumed.deadline.0 + Duration::seconds(1);
     let err = prepare_resume(&env.store, &t.id, past_deadline)
         .await
@@ -678,4 +680,27 @@ async fn supervising_a_stopped_task_hands_back_without_building() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("stopped"), "{text}");
     assert!(text.contains(&t.branch), "{text}");
+}
+
+#[tokio::test]
+async fn resume_refused_while_previous_supervisor_heartbeats() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    // Stopped, but the old supervisor may still be inside a long Build.
+    stop(&env.store, &t.id, now).await.unwrap();
+    let err = prepare_resume(&env.store, &t.id, now + Duration::seconds(10))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("heartbeat"), "{err}");
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped, "refusal changes nothing");
+
+    // A supervisor that exited cleanly cleared its heartbeat: resume at once.
+    env.store.clear_heartbeat(&t.id).await.unwrap();
+    let resumed = prepare_resume(&env.store, &t.id, now + Duration::seconds(10))
+        .await
+        .unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
 }
