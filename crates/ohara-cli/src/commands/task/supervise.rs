@@ -21,33 +21,62 @@ async fn get(store: &dyn TaskStore, id: &TaskId) -> Result<TaskRecord> {
         .with_context(|| format!("no task {id}"))
 }
 
-/// [`supervise`], but stop early when `cancel` resolves.
-pub async fn supervise_until(
-    store: Arc<dyn TaskStore>,
-    runner: RoleRunner,
-    id: &TaskId,
-    out: &mut dyn Write,
-    _cancel: impl std::future::Future<Output = ()>,
-) -> Result<TaskRecord> {
-    supervise(store, runner, id, out).await
-}
-
 /// Run the supervisor for `id` until it hands back, then report the result.
+/// Ctrl-C stops the task (see [`supervise_until`]).
 pub async fn supervise(
     store: Arc<dyn TaskStore>,
     runner: RoleRunner,
     id: &TaskId,
     out: &mut dyn Write,
 ) -> Result<TaskRecord> {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!("cannot listen for Ctrl-C: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+    supervise_until(store, runner, id, out, ctrl_c).await
+}
+
+/// [`supervise`], ending early when `cancel` resolves: the supervisor is
+/// dropped (its agent's process group is killed by the runner's drop guard)
+/// and the task is marked `Stopped` with its heartbeat cleared, so
+/// `ohara task resume` can pick it up at once.
+pub async fn supervise_until(
+    store: Arc<dyn TaskStore>,
+    runner: RoleRunner,
+    id: &TaskId,
+    out: &mut dyn Write,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<TaskRecord> {
     let git = Git::new(worktree_path(id)?);
     writeln!(
         out,
-        "task {id}: supervising (stop with `ohara task stop {id}`)"
+        "task {id}: supervising (Ctrl-C or `ohara task stop {id}` to stop)"
     )?;
-    Supervisor::new(store.clone(), runner, git)
-        .run(id)
-        .await
-        .with_context(|| format!("supervising task {id}"))?;
+    let supervisor = Supervisor::new(store.clone(), runner, git);
+    let finished = tokio::select! {
+        ran = supervisor.run(id) => Some(ran),
+        _ = cancel => None,
+    };
+    match finished {
+        Some(ran) => {
+            ran.with_context(|| format!("supervising task {id}"))?;
+        }
+        None => {
+            let change = StateChange {
+                to: TaskState::Stopped,
+                finished_at: Some(Utc::now()),
+                detail: Some("interrupted".to_string()),
+                heartbeat_at: None,
+            };
+            store
+                .set_state_if(id, &[TaskState::Running], &change)
+                .await?;
+            store.clear_heartbeat(id).await?;
+            writeln!(out, "task {id}: interrupted; stopped")?;
+        }
+    }
     let t = get(&*store, id).await?;
     let detail = t
         .detail
