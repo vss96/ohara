@@ -192,6 +192,35 @@ impl Git {
             .map(str::to_string)
             .collect())
     }
+
+    /// Stage everything (`git add -A`) and return the index's tree id,
+    /// without committing. Refused outside the work tree root.
+    pub fn stage_tree(&self) -> Result<String> {
+        self.ensure_own_toplevel()?;
+        self.run(&["add", "-A"])?;
+        Ok(self.run(&["write-tree"])?.trim().to_string())
+    }
+
+    /// The tree a commit points at.
+    pub fn tree_of(&self, commit: &str) -> Result<String> {
+        Ok(self
+            .run(&["rev-parse", &format!("{commit}^{{tree}}")])?
+            .trim()
+            .to_string())
+    }
+
+    /// Tracked files whose changes git would not see: flagged
+    /// `skip-worktree` (`S`) or `assume-unchanged` (lowercase tag) in
+    /// `git ls-files -v`.
+    pub fn hidden_files(&self) -> Result<Vec<String>> {
+        let out = self.run(&["ls-files", "-v", "-z"])?;
+        Ok(out
+            .split('\0')
+            .filter_map(|entry| entry.split_once(' '))
+            .filter(|(tag, _)| *tag == "S" || tag.chars().any(|c| c.is_ascii_lowercase()))
+            .map(|(_, path)| path.to_string())
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -224,6 +253,22 @@ mod tests {
         git.worktree_add(&wt, "ohara/x", &first).unwrap();
         assert!(wt.join("a.txt").exists());
         assert!(git.run(&["bogus-subcommand"]).is_err());
+    }
+
+    #[test]
+    fn stage_tree_matches_commit_and_hidden_files_are_listed() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "2").unwrap();
+        let tree = git.stage_tree().unwrap();
+        let sha = git.commit_all("first").unwrap();
+        assert_eq!(git.tree_of(&sha).unwrap(), tree);
+        assert!(git.hidden_files().unwrap().is_empty());
+        git.run(&["update-index", "--skip-worktree", "a.txt"])
+            .unwrap();
+        git.run(&["update-index", "--assume-unchanged", "b.txt"])
+            .unwrap();
+        assert_eq!(git.hidden_files().unwrap(), vec!["a.txt", "b.txt"]);
     }
 
     #[test]

@@ -26,7 +26,7 @@ const DRAFT_TIME: chrono::Duration = chrono::Duration::minutes(10);
 
 /// Fill `{{key}}` placeholders in one pass, so substituted text (which can
 /// contain anything, e.g. the user's outcome) is never re-scanned.
-fn render(template: &str, values: &[(&str, &str)]) -> String {
+pub(crate) fn render(template: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {

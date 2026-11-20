@@ -651,3 +651,35 @@ async fn heartbeat_updates_while_running() {
     assert!(distinct.len() >= 3, "heartbeats seen: {distinct:?}");
     assert!(distinct.windows(2).all(|w| w[0] < w[1]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_hidden_from_git_is_discarded() {
+    let fx = setup(done_check(), far(), None).await;
+    let rt = Scripted::new(move |n, req| {
+        match n {
+            0 => {
+                // Hide a protected-file edit from `git add -A`.
+                write(&req, "protected.txt", "tampered\n");
+                write(&req, "done.txt", "x\n");
+                Git::new(&req.cwd)
+                    .run(&["update-index", "--skip-worktree", "protected.txt"])
+                    .unwrap();
+            }
+            _ => write(&req, "done.txt", "x\n"),
+        }
+        Box::pin(async { done(None) })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(rt.calls().len(), 2);
+    let summary = fx.store.steps_of(1)[0].summary.clone().unwrap();
+    assert!(summary.contains("hidden"), "{summary}");
+    assert_eq!(fx.subjects(), vec!["ohara: round 2", "init"]);
+    assert_eq!(
+        std::fs::read_to_string(fx.worktree.join("protected.txt")).unwrap(),
+        "keep\n"
+    );
+    assert!(fx.git().hidden_files().unwrap().is_empty());
+}
