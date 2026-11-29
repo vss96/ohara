@@ -314,7 +314,8 @@ pub struct StateChange {
     pub to: TaskState,
     /// Written as given: `None` clears `finished_at`.
     pub finished_at: Option<DateTime<Utc>>,
-    /// Written only when `Some`.
+    /// Written only when `Some`, except that a change to `Running` writes it
+    /// as given: `None` clears a stale detail (e.g. "interrupted") on resume.
     pub detail: Option<String>,
     /// Written only when `Some`.
     pub heartbeat_at: Option<DateTime<Utc>>,

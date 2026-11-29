@@ -694,6 +694,40 @@ async fn resume_needs_an_interrupted_or_stopped_task() {
 }
 
 #[tokio::test]
+async fn resumed_task_does_not_keep_interrupted_detail() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    let interrupted = StateChange {
+        to: TaskState::Stopped,
+        finished_at: Some(now),
+        detail: Some("interrupted".to_string()),
+        heartbeat_at: None,
+    };
+    assert!(env
+        .store
+        .set_state_if(&t.id, &[TaskState::Running], &interrupted)
+        .await
+        .unwrap());
+    env.store.clear_heartbeat(&t.id).await.unwrap();
+    prepare_resume(&env.store, &t.id, now).await.unwrap();
+    let done = StateChange {
+        to: TaskState::Succeeded,
+        finished_at: Some(now),
+        detail: None,
+        heartbeat_at: None,
+    };
+    assert!(env
+        .store
+        .set_state_if(&t.id, &[TaskState::Running], &done)
+        .await
+        .unwrap());
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_ne!(stored.detail.as_deref(), Some("interrupted"));
+}
+
+#[tokio::test]
 async fn supervising_a_stopped_task_hands_back_without_building() {
     let _g = env_lock().lock().await;
     let env = setup(true).await;
