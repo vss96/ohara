@@ -1401,3 +1401,39 @@ async fn resume_settles_the_committed_rounds_open_proposals() {
     assert_eq!(d.state, DecisionState::Settled);
     assert_eq!(d.checkpoint_sha.as_deref(), Some(sha.as_str()));
 }
+
+// ------------------------------------- cost ceiling mid-build (I6)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_ceiling_is_checked_after_each_step_not_only_between_phases() {
+    let fx = setup(done_check(), far(), Some(50)).await;
+    let primary = Scripted::named("primary", move |_, _| {
+        Box::pin(async {
+            AgentOutcome {
+                cost: Some(CostCents(100)),
+                ..crashed()
+            }
+        })
+    });
+    let backup = Scripted::named("backup", move |_, _| {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            done(None)
+        })
+    });
+    let sup = Supervisor::new(
+        fx.store.clone() as Arc<dyn TaskStore>,
+        failover_runner(primary, backup),
+        fx.git(),
+    )
+    .with_stop_poll(StdDuration::from_millis(100));
+    let state = tokio::time::timeout(StdDuration::from_secs(10), sup.run(&fx.task.id))
+        .await
+        .expect("a spent ceiling must end the build")
+        .unwrap();
+
+    assert_eq!(state, TaskState::TimedOut);
+    let t = fx.store.task(&fx.task.id);
+    assert_eq!(t.detail.as_deref(), Some("cost ceiling"));
+    assert_eq!(t.cost_spent, CostCents(100));
+}

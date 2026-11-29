@@ -60,6 +60,10 @@ pub struct Args {
     /// and `gh` credentials). Without it, only local branches are created.
     #[arg(long)]
     pub push: bool,
+    /// Cost ceiling: cents (`500`) or dollars (`$5`, `$5.25`). Defaults to
+    /// `[budget] cost_ceiling_cents` in `$OHARA_HOME/config.toml`.
+    #[arg(long, value_name = "CENTS|$DOLLARS")]
+    pub max_cost: Option<String>,
     /// Manage existing tasks.
     #[command(subcommand)]
     pub command: Option<TaskCmd>,
@@ -203,6 +207,7 @@ pub async fn create_flow(
         workflow: args.workflow,
         repo: args.repo,
         push: args.push,
+        max_cost: None,
     };
     let task = create::create_until(store, runner, opts, now, supervise::shutdown()).await?;
     writeln!(out, "task {} drafted", task.id)?;

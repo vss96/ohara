@@ -49,6 +49,12 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     Ok(total)
 }
 
+/// Parse `--max-cost`: plain digits are cents (`500`), a leading `$` means
+/// dollars with up to two decimals (`$5`, `$5.25`). Zero is refused.
+pub fn parse_cost(s: &str) -> Result<ohara_core::task::CostCents> {
+    bail!("unimplemented: {s}")
+}
+
 /// Parse `--until`: an RFC 3339 timestamp, or `HH:MM` today in local time.
 /// A time that is not after `now` is an error.
 pub fn parse_until(s: &str, now: DateTime<Utc>) -> Result<Budget> {

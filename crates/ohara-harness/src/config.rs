@@ -139,6 +139,14 @@ impl HarnessConfig {
         Self::from_raw(raw)
     }
 
+    /// The default cost ceiling for new tasks, from `[budget]
+    /// cost_ceiling_cents` in the config file at `path` (`None` when unset
+    /// or the file is missing).
+    pub fn default_cost_ceiling(path: &Path) -> Result<Option<ohara_core::task::CostCents>> {
+        let _ = path;
+        Ok(None)
+    }
+
     /// Load `$OHARA_HOME/config.toml`.
     pub fn load_default() -> Result<Self> {
         let home = ohara_core::paths::ohara_home()?;
@@ -202,6 +210,25 @@ impl HarnessConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn budget_table_sets_the_default_cost_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(HarnessConfig::default_cost_ceiling(&path).unwrap(), None);
+        std::fs::write(&path, "[budget]\ncost_ceiling_cents = 700\n").unwrap();
+        assert_eq!(
+            HarnessConfig::default_cost_ceiling(&path).unwrap(),
+            Some(ohara_core::task::CostCents(700))
+        );
+        std::fs::write(&path, "[budget]\ncost_ceiling_cents = 0\n").unwrap();
+        assert!(HarnessConfig::default_cost_ceiling(&path).is_err());
+        std::fs::write(&path, "[budget]\nceiling = 5\n").unwrap();
+        assert!(HarnessConfig::default_cost_ceiling(&path).is_err(), "typo");
+        let cfg = "[budget]\ncost_ceiling_cents = 9\n[runtimes.claude]\nkind = \"claude-code\"\n";
+        std::fs::write(&path, cfg).unwrap();
+        assert!(HarnessConfig::load(&path).is_ok(), "[budget] is accepted");
+    }
+
     use super::*;
 
     // Spec §8a block; the one-line `[runtimes.x]  kind = ...` headers are

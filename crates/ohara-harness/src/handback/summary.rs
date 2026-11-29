@@ -450,6 +450,27 @@ mod tests {
     }
 
     #[test]
+    fn summary_says_which_runtimes_reported_no_cost() {
+        let t = task(TaskState::Succeeded);
+        let priced = StepRecord {
+            cost: Some(ohara_core::task::CostCents(5)),
+            ..step(&t, 0, "claude", None)
+        };
+        let unpriced = step(&t, 1, "my-generic", None);
+        let md = summary(&t, &[priced, unpriced], &[], Some(&report()), &[], &[]);
+        assert!(md.contains("cost unknown"), "{md}");
+        assert!(md.contains("my-generic"), "{md}");
+        assert!(!md.contains("unknown for claude"), "{md}");
+        let t2 = task(TaskState::Succeeded);
+        let only = StepRecord {
+            cost: Some(ohara_core::task::CostCents(5)),
+            ..step(&t2, 0, "claude", None)
+        };
+        let md = summary(&t2, &[only], &[], Some(&report()), &[], &[]);
+        assert!(!md.contains("cost unknown"), "{md}");
+    }
+
+    #[test]
     fn summary_marks_rubric_unscored() {
         let t = task(TaskState::Succeeded);
         let rubric = Rubric {

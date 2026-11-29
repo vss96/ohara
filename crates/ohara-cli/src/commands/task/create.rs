@@ -29,6 +29,8 @@ pub struct CreateOpts {
     pub repo: PathBuf,
     /// `--push`: allow hand-back to push and open draft PRs.
     pub push: bool,
+    /// `--max-cost`, else the config's default: the task's cost ceiling.
+    pub max_cost: Option<CostCents>,
 }
 
 /// The branch a task works on: `ohara/<id, lowercase>`.

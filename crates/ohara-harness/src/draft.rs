@@ -326,6 +326,8 @@ mod tests {
     #[derive(Default)]
     struct MemStore {
         updated: Mutex<Vec<TaskRecord>>,
+        steps: Mutex<Vec<StepRecord>>,
+        charged: Mutex<u64>,
     }
 
     #[async_trait::async_trait]
@@ -349,8 +351,9 @@ mod tests {
         async fn add_cost(
             &self,
             _: &ohara_core::task::TaskId,
-            _: ohara_core::task::CostCents,
+            delta: ohara_core::task::CostCents,
         ) -> ohara_core::Result<()> {
+            *self.charged.lock().unwrap() += delta.0;
             Ok(())
         }
         async fn set_round(&self, _: &ohara_core::task::TaskId, _: u32) -> ohara_core::Result<()> {
@@ -383,11 +386,14 @@ mod tests {
         async fn heartbeat(&self, _id: &TaskId, _at: chrono::DateTime<Utc>) -> CoreResult<()> {
             Ok(())
         }
-        async fn record_step(&self, _s: &StepRecord) -> CoreResult<()> {
+        async fn record_step(&self, s: &StepRecord) -> CoreResult<()> {
+            let mut steps = self.steps.lock().unwrap();
+            steps.retain(|o| (o.round, o.seq) != (s.round, s.seq));
+            steps.push(s.clone());
             Ok(())
         }
         async fn list_steps(&self, _id: &TaskId) -> CoreResult<Vec<StepRecord>> {
-            Ok(vec![])
+            Ok(self.steps.lock().unwrap().clone())
         }
         async fn put_decision(&self, _d: &DecisionRecord) -> CoreResult<()> {
             Ok(())
@@ -720,6 +726,42 @@ scale_max = 10
         assert_eq!(after, before, "HEAD is back on the task branch");
         let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
         assert!(detail.contains("modified"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn drafting_cost_is_charged_to_the_task() {
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let name = RuntimeName("fake".into());
+        let spec = RuntimeSpec {
+            kind: RuntimeKind::Fake,
+            model: None,
+            command: None,
+            prompt: None,
+            done: None,
+        };
+        let cfg = HarnessConfig {
+            runtimes: BTreeMap::from([(name.clone(), spec)]),
+            roles: RoleMap(BTreeMap::from([(Role::Contract, vec![name.clone()])])),
+        };
+        let outcome = AgentOutcome {
+            status: AgentStatus::Completed,
+            final_message: "done".into(),
+            cost: Some(CostCents(42)),
+            exit_code: Some(0),
+        };
+        let fake = Arc::new(FakeRuntime::new(name, vec![outcome]));
+        let runner = RoleRunner::new(&cfg, move |_, _| fake.clone()).unwrap();
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert_eq!(*store.charged.lock().unwrap(), 42);
     }
 
     #[tokio::test]
