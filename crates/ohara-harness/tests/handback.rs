@@ -265,6 +265,28 @@ fn draft_pr_body_carries_the_summary() {
 }
 
 #[test]
+fn draft_pr_body_is_capped() {
+    let (_d, git, incs, id) = github_task();
+    let rec = Recorder::default();
+    let huge = "x".repeat(200_000);
+    publish_with(
+        &git,
+        &task(id, true),
+        &incs,
+        PrMode::Draft,
+        &rec,
+        Some(&huge),
+    )
+    .unwrap();
+    let gh = &rec.calls()[1];
+    assert!(gh.len() < 55_000, "{}", gh.len());
+    assert!(
+        gh.contains("see summary.md"),
+        "tail points at the full summary"
+    );
+}
+
+#[test]
 fn draft_pr_text_is_built_by_the_harness() {
     let (_d, git, incs, id) = github_task();
     let rec = Recorder::default();

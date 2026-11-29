@@ -26,7 +26,7 @@ use chrono::Utc;
 use ohara_core::task::{ContractHash, StepRecord, TaskId, TaskState, TaskStore};
 
 use crate::agent::roles::RoleRunner;
-use crate::contract::check::CheckReport;
+use crate::contract::check::SavedCheck;
 use crate::contract::freeze::load_frozen;
 use crate::contract::Contract;
 use crate::decisions::mcp_config_for;
@@ -100,7 +100,7 @@ struct Run {
     /// Last guarded, committed checkpoint (or the task's base commit).
     checkpoint: String,
     /// The previous round's check, fed to the next builder prompt.
-    last_check: Option<CheckReport>,
+    last_check: Option<SavedCheck>,
     /// The final builder step of the current round.
     builder: Option<StepRecord>,
     /// Tree the guard approved this round.

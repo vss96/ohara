@@ -5,7 +5,7 @@ use std::path::Path;
 use ohara_core::task::decision::DecisionRecord;
 use ohara_core::task::{StepRecord, TaskRecord};
 
-use crate::contract::check::CheckReport;
+use crate::contract::check::SavedCheck;
 use crate::error::{Error, Result};
 
 /// The page skeleton; `__OHARA_DATA__` is replaced by the embedded JSON.
@@ -27,7 +27,7 @@ pub fn render_review_html(
     task: &TaskRecord,
     steps: &[StepRecord],
     decisions: &[DecisionRecord],
-    check: &CheckReport,
+    check: Option<&SavedCheck>,
 ) -> Result<String> {
     let data = serde_json::json!({
         "task": task,
@@ -46,7 +46,7 @@ pub fn write_review_html(
     task: &TaskRecord,
     steps: &[StepRecord],
     decisions: &[DecisionRecord],
-    check: &CheckReport,
+    check: Option<&SavedCheck>,
 ) -> Result<()> {
     std::fs::write(path, render_review_html(task, steps, decisions, check)?)?;
     Ok(())
@@ -63,7 +63,7 @@ mod tests {
     fn review_html_is_self_contained() {
         let t = task(TaskState::Succeeded);
         let d = decision(&t, "which?", CostIfWrong::High, DecisionState::Settled);
-        let html = render_review_html(&t, &[], &[d], &CheckReport::default()).unwrap();
+        let html = render_review_html(&t, &[], &[d], None).unwrap();
         assert!(
             !html.contains("http://") && !html.contains("https://"),
             "{html}"
@@ -82,7 +82,7 @@ mod tests {
             CostIfWrong::Low,
             DecisionState::Settled,
         );
-        let html = render_review_html(&t, &[], &[d], &CheckReport::default()).unwrap();
+        let html = render_review_html(&t, &[], &[d], None).unwrap();
         assert!(!html.contains("</script><script>"), "{html}");
         assert_eq!(
             html.matches("</script>").count(),

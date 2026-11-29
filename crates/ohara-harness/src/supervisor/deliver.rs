@@ -1,18 +1,18 @@
 //! Hand-back delivery: cut the run's checkpoints into increments and publish
 //! them as stacked branches.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use ohara_core::task::decision::DecisionRecord;
-use ohara_core::task::{StepRecord, StepState, TaskRecord};
+use ohara_core::task::{StepRecord, TaskRecord};
 
 use super::{blocking, Run, Supervisor};
-use crate::contract::check::CheckReport;
+use crate::contract::check::SavedCheck;
 use crate::error::Result;
-use crate::handback::review_html::write_review_html;
-use crate::handback::summary::summary;
+use crate::handback::reports::{checkpoints, save_deliveries, write_reports};
 use crate::handback::{cut_increments, publish_with, Delivery, PrMode};
+
+pub use crate::handback::reports::{LAST_CHECK, REVIEW_HTML, SUMMARY};
 
 /// Where hand-back leaves what it did (and what the user may still run),
 /// under the task directory. The CLI prints it.
@@ -21,37 +21,6 @@ pub const HANDBACK_NOTE: &str = "handback.txt";
 /// The increment branch names hand-back created, one per line, so `task
 /// show` can say where the work went once the working branch is replaced.
 pub const HANDBACK_BRANCHES: &str = "branches.txt";
-
-/// The newest check report, saved at every CheckContract.
-pub const LAST_CHECK: &str = "last-check.json";
-
-/// The Markdown hand-back summary (also the draft PR body's tail).
-pub const SUMMARY: &str = "summary.md";
-
-/// The self-contained review page.
-pub const REVIEW_HTML: &str = "review.html";
-
-/// Committed checkpoints as `(round, sha)`, oldest first: the newest
-/// `Passed` build step of each round that carries a `head_sha`.
-fn checkpoints(steps: &[ohara_core::task::StepRecord]) -> Vec<(u32, String)> {
-    let mut by_round: BTreeMap<u32, (u32, &String)> = BTreeMap::new();
-    for s in steps
-        .iter()
-        .filter(|s| s.round >= 1 && s.state == StepState::Passed)
-    {
-        let Some(sha) = s.head_sha.as_ref() else {
-            continue;
-        };
-        let newer = by_round.get(&s.round).is_none_or(|(seq, _)| s.seq > *seq);
-        if newer {
-            by_round.insert(s.round, (s.seq, sha));
-        }
-    }
-    by_round
-        .into_iter()
-        .map(|(round, (_, sha))| (round, sha.clone()))
-        .collect()
-}
 
 fn render(deliveries: &[Delivery]) -> String {
     let mut out = String::new();
@@ -74,15 +43,17 @@ fn render(deliveries: &[Delivery]) -> String {
     out
 }
 
-/// The task dir's newest saved check report; empty when none was saved.
-pub fn load_last_check(task_dir: &std::path::Path) -> CheckReport {
-    let read = std::fs::read_to_string(task_dir.join(LAST_CHECK));
-    match read {
-        Ok(json) => serde_json::from_str(&json).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "ignoring an unreadable saved check report");
-            CheckReport::default()
-        }),
-        Err(_) => CheckReport::default(),
+/// The check of the run's final checkpoint: this run's own newest check when
+/// it ran on that checkpoint, else (after a resume) the saved one if it is
+/// bound to it. `None` when no check covers the final checkpoint.
+fn final_check(run: &Run) -> Option<SavedCheck> {
+    let live = run
+        .last_check
+        .as_ref()
+        .filter(|c| c.checkpoint_sha == run.checkpoint);
+    match live {
+        Some(c) => Some(c.clone()),
+        None => SavedCheck::load(&run.task_dir.join(LAST_CHECK), &run.checkpoint),
     }
 }
 
@@ -98,9 +69,16 @@ impl Supervisor {
                 return;
             }
         };
-        let check = load_last_check(&run.task_dir);
+        let check = final_check(run);
         let rubrics = &run.contract.rubrics;
-        let draft = summary(&task, &steps, &decisions, &check, rubrics, &[]);
+        let draft = crate::handback::summary::summary(
+            &task,
+            &steps,
+            &decisions,
+            check.as_ref(),
+            rubrics,
+            &[],
+        );
         let (note, deliveries) = match self.cut_and_publish(run, &task, &steps, &draft).await {
             Ok(done) => done,
             Err(e) => {
@@ -111,16 +89,17 @@ impl Supervisor {
                 )
             }
         };
-        let final_summary = summary(&task, &steps, &decisions, &check, rubrics, &deliveries);
-        write_report(run, SUMMARY, &final_summary);
-        if let Err(e) = write_review_html(
-            &run.task_dir.join(REVIEW_HTML),
+        save_deliveries(&run.task_dir, &deliveries);
+        if let Err(e) = write_reports(
+            &run.task_dir,
             &task,
             &steps,
             &decisions,
-            &check,
+            check.as_ref(),
+            rubrics,
+            &deliveries,
         ) {
-            tracing::warn!(task = %run.id, error = %e, "could not write review.html");
+            tracing::warn!(task = %run.id, error = %e, "could not write the hand-back reports");
         }
         let path = run.task_dir.join(HANDBACK_NOTE);
         if note.is_empty() {
@@ -181,11 +160,5 @@ impl Supervisor {
         let names: Vec<&str> = deliveries.iter().map(|d| d.branch.as_str()).collect();
         std::fs::write(branches, names.join("\n") + "\n")?;
         Ok((render(&deliveries), deliveries))
-    }
-}
-
-fn write_report(run: &Run, name: &str, text: &str) {
-    if let Err(e) = std::fs::write(run.task_dir.join(name), text) {
-        tracing::warn!(task = %run.id, file = name, error = %e, "could not write a hand-back report");
     }
 }

@@ -539,6 +539,8 @@ async fn fixes_failing_test_and_succeeds() {
     assert!(page.contains("prefers-color-scheme"), "{page}");
     let check = std::fs::read_to_string(dir.join("last-check.json")).unwrap();
     assert!(check.contains("\"satisfied\": true"), "{check}");
+    assert!(check.contains("\"checkpoint_sha\""), "{check}");
+    assert!(summary.contains("Script results (round 1)"), "{summary}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

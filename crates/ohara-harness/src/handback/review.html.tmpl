@@ -55,9 +55,10 @@ dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
   add(app, el("h1", "", t.outcome), el("div", "muted", "task " + t.id + " - " + t.state +
     " - cost " + t.cost_spent + " cents" + (t.cost_ceiling == null ? "" : " of " + t.cost_ceiling)));
 
-  add(app, el("h2", "", "Script results"));
-  if (!data.check.scripts.length) add(app, el("p", "muted", "No check ran."));
-  data.check.scripts.forEach(function (s) {
+  var check = data.check;
+  add(app, el("h2", "", check ? "Script results (round " + check.round + ")" : "Script results"));
+  if (!check) add(app, el("p", "muted", "No check result for the final checkpoint."));
+  (check ? check.report.scripts : []).forEach(function (s) {
     add(app, add(el("div", "card"), el("span", s.passed ? "ok" : "fail", s.passed ? "passed " : "failed "),
       el("strong", "", s.name), el("span", "muted", s.tests_run == null ? "" : " - " + s.tests_run + " tests")));
   });

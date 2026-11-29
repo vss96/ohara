@@ -9,7 +9,7 @@ use super::isolation::Baseline;
 use super::resume::BASELINE_FILE;
 use super::{blocking, prompt, unwind, End, Next, Phase, Run, Supervisor};
 use crate::agent::{AgentRequest, AgentStatus};
-use crate::contract::check::{check, CheckReport};
+use crate::contract::check::{check, SavedCheck};
 use crate::decisions::{settle_round, Settlement};
 use crate::error::Result;
 use crate::git::Git;
@@ -91,7 +91,7 @@ impl Supervisor {
         let prompt = prompt::builder(
             &task.outcome.0,
             &run.contract,
-            run.last_check.as_ref(),
+            run.last_check.as_ref().map(|c| &c.report),
             &decisions,
         )
         .await;
@@ -321,7 +321,12 @@ impl Supervisor {
         if restored {
             tracing::warn!(task = %run.id, round, "contract scripts changed git metadata (config/exclude); restored it");
         }
-        persist_check(&run.task_dir, &report);
+        let saved = SavedCheck {
+            round,
+            checkpoint_sha: run.checkpoint.clone(),
+            report: report.clone(),
+        };
+        saved.save(&run.task_dir.join(LAST_CHECK));
         let task = self.task(&run.id).await?;
         let runtime = run
             .builder
@@ -360,21 +365,11 @@ impl Supervisor {
             run.baseline.clone(),
         );
         blocking(move || unwind(&git, base.as_ref(), &sha)).await?;
+        run.last_check = Some(saved);
         if report.satisfied {
             return Ok(Next::To(Phase::HandBack));
         }
-        run.last_check = Some(report);
         run.next_round();
         Ok(Next::To(Phase::Build))
-    }
-}
-
-/// Save the newest check report; best effort (it only feeds reports).
-fn persist_check(task_dir: &std::path::Path, report: &CheckReport) {
-    let saved = serde_json::to_string_pretty(report)
-        .map_err(std::io::Error::other)
-        .and_then(|json| std::fs::write(task_dir.join(LAST_CHECK), json));
-    if let Err(e) = saved {
-        tracing::warn!(error = %e, "could not save the check report");
     }
 }

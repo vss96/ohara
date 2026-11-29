@@ -68,7 +68,7 @@ pub struct SavedCheck {
 }
 
 impl SavedCheck {
-    /// Save as `<dir>/<file>`; best effort (it only feeds reports).
+    /// Save to `path`; best effort (it only feeds reports).
     pub fn save(&self, path: &Path) {
         let saved = serde_json::to_string_pretty(self)
             .map_err(std::io::Error::other)
@@ -81,8 +81,27 @@ impl SavedCheck {
     /// Load `path`, but only when it was run on `checkpoint`. A missing file
     /// is normal (`None`); an unreadable, malformed or stale one is `None`
     /// with a warning.
-    pub fn load(_path: &Path, _checkpoint: &str) -> Option<Self> {
-        None
+    pub fn load(path: &Path, checkpoint: &str) -> Option<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "could not read the saved check report");
+                return None;
+            }
+        };
+        let saved: Self = match serde_json::from_str(&text) {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ignoring a malformed saved check report");
+                return None;
+            }
+        };
+        if saved.checkpoint_sha != checkpoint {
+            tracing::warn!(path = %path.display(), "ignoring a saved check report for another checkpoint");
+            return None;
+        }
+        Some(saved)
     }
 }
 

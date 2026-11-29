@@ -11,7 +11,7 @@ use ohara_core::task::decision::{CostIfWrong, DecisionId, DecisionRecord, Decisi
 use ohara_core::task::{StepRecord, TaskRecord, TaskState};
 
 use super::Delivery;
-use crate::contract::check::CheckReport;
+use crate::contract::check::SavedCheck;
 use crate::contract::Rubric;
 
 /// Longest decision question / choice shown, in characters.
@@ -19,10 +19,76 @@ const FIELD_MAX: usize = 160;
 /// Most decision lines shown per section.
 const LINES_MAX: usize = 60;
 
+/// Words that close an issue when followed by a reference.
+const CLOSING: [&str; 9] = [
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
+/// Zero-width space: invisible, but stops GitHub linking or parsing the text.
+const ZWSP: char = '\u{200b}';
+
+/// True when `token` could be an issue/PR/URL reference.
+fn looks_like_ref(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
+    t.starts_with('#')
+        || t.contains('#')
+        || token.contains("://")
+        || t.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("gh-"))
+}
+
+/// Break a closing keyword that precedes a reference, so a merged PR cannot
+/// close an issue the agent named.
+fn break_closing(tokens: &[&str]) -> Vec<String> {
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let word = t.trim_end_matches(':').to_lowercase();
+            let live = CLOSING.contains(&word.as_str())
+                && tokens.get(i + 1).is_some_and(|next| looks_like_ref(next));
+            match (live, t.chars().next()) {
+                (true, Some(first)) => format!("{first}{ZWSP}{}", &t[first.len_utf8()..]),
+                _ => (*t).to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Escape one character, and break `://` and `GH-<n>` as they are met.
+fn push_safe(out: &mut String, chars: &[char], i: usize) {
+    let c = chars[i];
+    let at = |off: usize| chars.get(i + off).copied();
+    match c {
+        '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '#' | '~' | '!' | '&' => {
+            out.push('\\');
+            out.push(c);
+        }
+        // Stops GitHub turning `@name` into a mention.
+        '@' => {
+            out.push(c);
+            out.push(ZWSP);
+        }
+        ':' if at(1) == Some('/') && at(2) == Some('/') => {
+            out.push_str(":/");
+            out.push(ZWSP);
+        }
+        '-' if i >= 2
+            && chars[i - 2].eq_ignore_ascii_case(&'g')
+            && chars[i - 1].eq_ignore_ascii_case(&'h')
+            && at(1).is_some_and(|d| d.is_ascii_digit()) =>
+        {
+            out.push(c);
+            out.push(ZWSP);
+        }
+        _ => out.push(c),
+    }
+}
+
 /// One line of agent-authored text made safe for markdown and `gh` argv:
 /// whitespace collapsed (no line breaks, so it cannot open a heading or list),
-/// control characters dropped, markdown and mention syntax escaped, and the
-/// result capped at `max` characters.
+/// control characters dropped, markdown and mention syntax escaped, URLs and
+/// `GH-<n>` references broken, closing keywords before a reference broken,
+/// and the result capped at `max` characters.
 pub(crate) fn inline(s: &str, max: usize) -> String {
     let flat: String = s
         .chars()
@@ -32,17 +98,12 @@ pub(crate) fn inline(s: &str, max: usize) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let cut = flat.chars().count() > max;
+    let kept: String = flat.chars().take(max).collect();
+    let tokens: Vec<&str> = kept.split(' ').collect();
+    let chars: Vec<char> = break_closing(&tokens).join(" ").chars().collect();
     let mut out = String::new();
-    for c in flat.chars().take(max) {
-        match c {
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '#' | '~' | '!' | '&' => {
-                out.push('\\');
-                out.push(c);
-            }
-            // A zero-width space stops GitHub turning `@name` into a mention.
-            '@' => out.push_str("@\u{200b}"),
-            _ => out.push(c),
-        }
+    for i in 0..chars.len() {
+        push_safe(&mut out, &chars, i);
     }
     if cut {
         out.push_str("...");
@@ -93,16 +154,34 @@ fn duration(d: chrono::Duration) -> String {
     format!("{}m{:02}s", secs / 60, secs % 60)
 }
 
-fn header(task: &TaskRecord, out: &mut String) {
+/// When the run started: its first build step (approval time is not
+/// recorded, and round 0 is contract drafting).
+fn run_started(steps: &[StepRecord]) -> Option<chrono::DateTime<chrono::Utc>> {
+    steps
+        .iter()
+        .filter(|s| s.round >= 1)
+        .map(|s| s.started_at)
+        .min()
+}
+
+fn header(task: &TaskRecord, steps: &[StepRecord], out: &mut String) {
     let _ = writeln!(out, "## Outcome\n\n{}\n", inline(&task.outcome.0, 400));
     let _ = writeln!(out, "- State: {}", task.state.as_str());
-    let used = match task.finished_at {
-        Some(end) => duration(end - task.created_at),
-        None => "still running".to_string(),
+    let time = match (run_started(steps), task.finished_at) {
+        (Some(start), Some(end)) => format!(
+            "{} used of {} (measured from the first build step)",
+            duration(end - start),
+            duration(task.deadline.0 - start)
+        ),
+        (Some(start), None) => format!(
+            "still running; budget {} (from the first build step)",
+            duration(task.deadline.0 - start)
+        ),
+        (None, _) => "no build step ran".to_string(),
     };
     let _ = writeln!(
         out,
-        "- Time: {used} used since creation; deadline {}",
+        "- Time: {time}; deadline {}",
         task.deadline.0.to_rfc3339()
     );
     let ceiling = match task.cost_ceiling {
@@ -112,13 +191,18 @@ fn header(task: &TaskRecord, out: &mut String) {
     let _ = writeln!(out, "- Cost: {} cents used, {ceiling}", task.cost_spent.0);
 }
 
-fn scripts(check: &CheckReport, out: &mut String) {
-    let _ = writeln!(out, "\n## Script results\n");
-    if check.scripts.is_empty() {
-        let _ = writeln!(out, "No check ran.");
+fn scripts(check: Option<&SavedCheck>, out: &mut String) {
+    let Some(saved) = check else {
+        let _ = writeln!(out, "\n## Script results\n");
+        let _ = writeln!(out, "No check result for the final checkpoint.");
+        return;
+    };
+    let _ = writeln!(out, "\n## Script results (round {})\n", saved.round);
+    if saved.report.scripts.is_empty() {
+        let _ = writeln!(out, "No scripts.");
         return;
     }
-    for s in &check.scripts {
+    for s in &saved.report.scripts {
         let verdict = if s.passed { "passed" } else { "failed" };
         let tests = s
             .tests_run
@@ -222,7 +306,7 @@ fn failovers(steps: &[StepRecord], out: &mut String) {
     }
 }
 
-fn not_done(task: &TaskRecord, check: &CheckReport, out: &mut String) {
+fn not_done(task: &TaskRecord, check: Option<&SavedCheck>, out: &mut String) {
     if task.state != TaskState::TimedOut {
         return;
     }
@@ -232,7 +316,10 @@ fn not_done(task: &TaskRecord, check: &CheckReport, out: &mut String) {
         "The task timed out ({}). The branch is at its last checkpoint.",
         inline(task.detail.as_deref().unwrap_or("deadline"), FIELD_MAX)
     );
-    for s in check.scripts.iter().filter(|s| !s.passed) {
+    let failing = check
+        .map(|c| c.report.scripts.as_slice())
+        .unwrap_or_default();
+    for s in failing.iter().filter(|s| !s.passed) {
         let _ = writeln!(
             out,
             "- script still failing: {}",
@@ -260,17 +347,18 @@ fn delivered(deliveries: &[Delivery], out: &mut String) {
 
 /// Render the Markdown summary: outcome, script results, rubric, decision
 /// trail, rejected decisions, failovers, and (when timed out) what was not
-/// done. `rubrics` come from the frozen contract.
+/// done. `rubrics` come from the frozen contract; `check` is the newest check
+/// of the final checkpoint, if there is one.
 pub fn summary(
     task: &TaskRecord,
     steps: &[StepRecord],
     decisions: &[DecisionRecord],
-    check: &CheckReport,
+    check: Option<&SavedCheck>,
     rubrics: &[Rubric],
     deliveries: &[Delivery],
 ) -> String {
     let mut out = String::new();
-    header(task, &mut out);
+    header(task, steps, &mut out);
     scripts(check, &mut out);
     rubric(rubrics, &mut out);
     decisions_section(decisions, &mut out);
@@ -284,22 +372,26 @@ pub fn summary(
 mod tests {
     use super::super::test_fixtures::{decision, step, task};
     use super::*;
-    use crate::contract::check::ScriptResult;
+    use crate::contract::check::{CheckReport, ScriptResult};
     use ohara_core::task::decision::{CostIfWrong, DecisionState};
     use ohara_core::task::TaskState;
 
-    fn report() -> CheckReport {
-        CheckReport {
-            scripts: vec![ScriptResult {
-                name: "unit".into(),
-                passed: true,
-                exit_code: Some(0),
-                tests_run: Some(4),
-                missing_required: Vec::new(),
-                failures: Vec::new(),
-                log: "l.log".into(),
-            }],
-            satisfied: true,
+    fn report() -> SavedCheck {
+        SavedCheck {
+            round: 2,
+            checkpoint_sha: "sha".into(),
+            report: CheckReport {
+                scripts: vec![ScriptResult {
+                    name: "unit".into(),
+                    passed: true,
+                    exit_code: Some(0),
+                    tests_run: Some(4),
+                    missing_required: Vec::new(),
+                    failures: Vec::new(),
+                    log: "l.log".into(),
+                }],
+                satisfied: true,
+            },
         }
     }
 
@@ -322,7 +414,7 @@ mod tests {
             &t,
             &[],
             &[low, mid_a, child, mid_b, high],
-            &report(),
+            Some(&report()),
             &[],
             &[],
         );
@@ -366,7 +458,7 @@ mod tests {
             pass_mark: 3,
             scale_max: 5,
         };
-        let md = summary(&t, &[], &[], &report(), &[rubric], &[]);
+        let md = summary(&t, &[], &[], Some(&report()), &[rubric], &[]);
         assert!(md.contains("readable"), "{md}");
         assert!(md.contains("not scored in phase 1"), "{md}");
     }
@@ -388,14 +480,20 @@ mod tests {
             step(&t, 1, "codex", Some("claude")),
         ];
         let mut failing = report();
-        failing.satisfied = false;
-        failing.scripts[0].passed = false;
-        let md = summary(&t, &steps, &[d, r], &failing, &[], &[]);
+        failing.report.satisfied = false;
+        failing.report.scripts[0].passed = false;
+        let md = summary(&t, &steps, &[d, r], Some(&failing), &[], &[]);
         assert!(!md.contains("\n## injected"), "{md}");
         assert!(!md.contains("@everyone"), "{md}");
         assert!(md.len() < 4000, "{}", md.len());
         assert!(md.contains("assumption failed"), "{md}");
         assert!(md.contains("claude") && md.contains("codex"), "{md}");
         assert!(md.contains("Not done"), "{md}");
+        assert!(md.contains("Script results (round 2)"), "{md}");
+        let none = summary(&t, &[], &[], None, &[], &[]);
+        assert!(
+            none.contains("No check result for the final checkpoint"),
+            "{none}"
+        );
     }
 }

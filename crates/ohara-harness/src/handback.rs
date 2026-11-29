@@ -1,6 +1,8 @@
 //! Hand-back: turn a run's checkpoints into stacked increment branches.
 
 mod increments;
+/// Writing and regenerating the hand-back reports.
+pub mod reports;
 /// The self-contained `review.html` page.
 pub mod review_html;
 /// The Markdown hand-back summary.
@@ -12,6 +14,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use ohara_core::task::TaskRecord;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::git::{Git, REDIRECT_ENV, SAFE_CONFIG};
@@ -46,7 +49,7 @@ pub enum PrMode {
 }
 
 /// One published increment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivery {
     /// The increment's branch, `ohara/<id>/<n>`.
     pub branch: String,
@@ -203,7 +206,25 @@ fn pr_text(
         body.push_str("\n---\n\n");
         body.push_str(summary);
     }
-    (title, body)
+    (title, cap_body(body))
+}
+
+/// Longest PR body sent (GitHub's own limit is 65,536 characters).
+const BODY_MAX: usize = 50_000;
+
+/// Cut `body` to [`BODY_MAX`] bytes (at a character boundary) and point at
+/// the full summary.
+fn cap_body(mut body: String) -> String {
+    if body.len() <= BODY_MAX {
+        return body;
+    }
+    let mut end = BODY_MAX;
+    while !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    body.truncate(end);
+    body.push_str("\n\n... truncated; see summary.md in the task directory for the rest.\n");
+    body
 }
 
 /// The publish commands for one increment, as `(program, args)` pairs.
