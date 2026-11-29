@@ -14,6 +14,7 @@ pub mod test_output;
 
 /// Resource limits for a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Budget {
     /// When the task must be done.
     pub deadline: Deadline,
@@ -34,6 +35,7 @@ pub enum ScriptKind {
 
 /// One script the contract requires to pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Script {
     /// Display name.
     pub name: String,
@@ -65,6 +67,7 @@ impl Script {
 
 /// A rubric criterion. Phase 1 records and shows it; the judge scores it later.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rubric {
     /// Stable id.
     pub id: String,
@@ -78,6 +81,7 @@ pub struct Rubric {
 
 /// The task contract, serialised as `contract.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     /// The outcome the task must achieve.
     pub outcome: String,

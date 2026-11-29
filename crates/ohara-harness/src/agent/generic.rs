@@ -134,6 +134,7 @@ mod tests {
             deadline: Deadline(Utc::now() + chrono::Duration::seconds(secs)),
             transcript: dir.join("transcript.log"),
             model: None,
+            writable_dirs: Vec::new(),
         }
     }
 

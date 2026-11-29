@@ -65,6 +65,13 @@ impl Git {
     /// Run `git <args>` feeding `stdin`, returning stdout. Hooks and
     /// fsmonitor are always disabled ([`SAFE_CONFIG`]).
     pub fn run_with_stdin(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        let out = self.run_raw(args, stdin)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// [`Git::run_with_stdin`] returning stdout bytes untouched, for paths
+    /// that need not be valid UTF-8.
+    pub(crate) fn run_raw(&self, args: &[&str], stdin: Option<&str>) -> Result<Vec<u8>> {
         let mut cmd = Command::new("git");
         for var in REDIRECT_ENV {
             cmd.env_remove(var);
@@ -92,7 +99,7 @@ impl Git {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     }
 
     /// Run `git <args>` with the harness commit identity configured.
@@ -142,9 +149,10 @@ impl Git {
         self.run(&["clean", "-ffd"]).map(|_| ())
     }
 
-    /// `git status --porcelain` output (empty when the tree is clean).
+    /// `git status --porcelain` output (empty when the tree is clean), listing
+    /// every untracked file whatever `status.showUntrackedFiles` says.
     pub fn status_porcelain(&self) -> Result<String> {
-        self.run(&["status", "--porcelain"])
+        self.run(&["status", "--porcelain", "--untracked-files=all"])
     }
 
     /// Stage everything (`git add -A`, tracked and untracked) and commit it,
@@ -237,21 +245,25 @@ impl Git {
         ])
     }
 
-    /// Ignored untracked paths, with wholly ignored directories collapsed to
-    /// `dir/` (`git ls-files -o -i --exclude-standard --directory`).
-    pub fn ignored_paths(&self) -> Result<BTreeSet<String>> {
-        let out = self.run(&[
-            "ls-files",
-            "-o",
-            "-i",
-            "--exclude-standard",
-            "--directory",
-            "-z",
-        ])?;
+    /// Ignored untracked paths as raw bytes (names need not be UTF-8), with
+    /// wholly ignored directories collapsed to `dir/`
+    /// (`git ls-files -o -i --exclude-standard --directory`).
+    pub fn ignored_paths(&self) -> Result<BTreeSet<Vec<u8>>> {
+        let out = self.run_raw(
+            &[
+                "ls-files",
+                "-o",
+                "-i",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+            None,
+        )?;
         Ok(out
-            .split('\0')
+            .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
-            .map(str::to_string)
+            .map(<[u8]>::to_vec)
             .collect())
     }
 
@@ -280,6 +292,21 @@ mod tests {
         git.run(&["config", "user.name", "t"]).unwrap();
         git.run(&["config", "user.email", "t@example.com"]).unwrap();
         (dir, git)
+    }
+
+    #[test]
+    fn status_lists_untracked_files_despite_user_config() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        git.commit_all("first").unwrap();
+        git.run(&["config", "status.showUntrackedFiles", "no"])
+            .unwrap();
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/inner.txt"), "x").unwrap();
+        let status = git.status_porcelain().unwrap();
+        assert!(status.contains("new.txt"), "{status}");
+        assert!(status.contains("sub/inner.txt"), "{status}");
     }
 
     #[test]

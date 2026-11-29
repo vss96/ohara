@@ -100,6 +100,7 @@ mod tests {
             deadline: Deadline(Utc::now()),
             transcript: dir.path().join("t"),
             model: None,
+            writable_dirs: Vec::new(),
         };
         assert_eq!(
             rt.run(req()).await.unwrap().status,

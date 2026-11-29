@@ -417,6 +417,66 @@ async fn approve_recovers_after_freeze_succeeded_but_record_update_failed() {
 }
 
 #[tokio::test]
+async fn approve_rejects_an_expired_recovered_deadline() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t0 = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::minutes(10))),
+        t0,
+    )
+    .await
+    .unwrap();
+    let flaky = Flaky {
+        inner: &env.store,
+        armed: std::sync::atomic::AtomicBool::new(true),
+    };
+    assert!(approve(&flaky, &t.id, t0, None).await.is_err());
+    let err = approve(&flaky, &t.id, t0 + Duration::minutes(20), None)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("already passed"), "{msg}");
+    assert!(
+        msg.contains(&format!("refs/ohara/tasks/{}/contract", t.id)),
+        "{msg}"
+    );
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::AwaitingApproval);
+}
+
+#[tokio::test]
+async fn approve_measures_the_for_budget_from_after_the_edit() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    let mut slow = |_: &Path| -> anyhow::Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        Ok(())
+    };
+    let run = approve(&env.store, &t.id, now, Some(&mut slow))
+        .await
+        .unwrap();
+    let floor = now + Duration::milliseconds(400);
+    assert!(run.heartbeat_at.unwrap() >= floor, "{:?}", run.heartbeat_at);
+    assert!(
+        run.deadline.0 >= floor + Duration::hours(1),
+        "{:?}",
+        run.deadline
+    );
+}
+
+#[tokio::test]
 async fn failed_create_removes_worktree_and_branch() {
     let _g = env_lock().lock().await;
     let mut env = setup(true).await;
@@ -791,6 +851,49 @@ fn hanging_builder(entered: Arc<tokio::sync::Notify>) -> RoleRunner {
         rt.clone() as Arc<dyn ohara_harness::agent::AgentRuntime>
     })
     .unwrap()
+}
+
+#[tokio::test]
+async fn malformed_workflow_is_an_error_and_leaves_the_task_stopped() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    let file = ohara_core::paths::ohara_home()
+        .unwrap()
+        .join("workflows")
+        .join("feature.toml");
+    std::fs::write(&file, "this is [not valid toml").unwrap();
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    let err = supervise(store, runner(), &t.id, &mut out)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("workflow"), "{err:#}");
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped, "not stuck as Running");
+    assert_eq!(stored.heartbeat_at, None, "resumable once fixed");
+    assert!(
+        stored.detail.as_deref().unwrap_or("").contains("workflow"),
+        "{:?}",
+        stored.detail
+    );
+}
+
+#[tokio::test]
+async fn missing_workflow_falls_back_to_global_roles() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    stop(&env.store, &t.id, Utc::now()).await.unwrap();
+    let ghost = TaskRecord {
+        workflow: "ghost".into(),
+        ..env.store.get_task(&t.id).await.unwrap().unwrap()
+    };
+    env.store.update_task(&ghost).await.unwrap();
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    let done = supervise(store, runner(), &t.id, &mut out).await.unwrap();
+    assert_eq!(done.state, TaskState::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread")]

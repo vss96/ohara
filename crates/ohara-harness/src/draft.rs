@@ -15,6 +15,7 @@ use crate::agent::{AgentRequest, AgentStatus};
 use crate::contract::{normalize_glob, Budget, Contract};
 use crate::error::{Error, Result};
 use crate::git::Git;
+use crate::supervisor::isolation::Baseline;
 use crate::workflow::Workflow;
 
 const PROMPT: &str = include_str!("prompts/contract.md");
@@ -178,6 +179,14 @@ pub(crate) async fn draft_in(
     task_dir: &Path,
 ) -> Result<Contract> {
     let template = template_contract(task, wf)?;
+    let scoped;
+    let runner = match &wf.roles {
+        Some(roles) => {
+            scoped = runner.with_roles(roles)?;
+            &scoped
+        }
+        None => runner,
+    };
     let git = Git::new(cwd);
     git.ensure_own_toplevel()?;
     if !git.status_porcelain()?.trim().is_empty() {
@@ -187,6 +196,7 @@ pub(crate) async fn draft_in(
         )));
     }
     let head = git.head()?;
+    let baseline = Baseline::take(&git)?;
     let scratch = task_dir.join("draft");
     std::fs::create_dir_all(&scratch)?;
     let draft_path = scratch.join("contract.draft.toml");
@@ -213,6 +223,7 @@ pub(crate) async fn draft_in(
         deadline: Deadline((now + DRAFT_TIME).min(task.deadline.0)),
         transcript: scratch.join("contract-draft.log"),
         model: None,
+        writable_dirs: vec![scratch.clone()],
     };
     // Drafting is round 0, so it never collides with build rounds (>= 1).
     let step = StepRecord {
@@ -234,8 +245,7 @@ pub(crate) async fn draft_in(
     // A failed attempt may have dirtied the worktree or left a partial draft;
     // each fallback attempt starts from the clean pre-run state.
     let reset = || {
-        git.reset_hard(&head)?;
-        git.clean()?;
+        crate::supervisor::unwind(&git, Some(&baseline), &head)?;
         match std::fs::remove_file(&draft_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -243,12 +253,20 @@ pub(crate) async fn draft_in(
         }
     };
     let ran = runner.run(Role::Contract, req, step, store, reset).await;
-    // Undo anything the final attempt did to the worktree, even if it errored.
-    let modified = git.head()? != head || git.status_porcelain()?.trim() != "";
-    if modified {
-        git.reset_hard(&head)?;
-        git.clean()?;
-    }
+    // Undo anything the final attempt did to the worktree, even if it errored:
+    // tracked and untracked changes, git metadata and new ignored files.
+    // Same order as the supervisor: metadata first (a planted exclude or
+    // filter driver must not influence the cleanup), then new ignored files,
+    // then detect tracked/untracked changes, then reset.
+    let meta_dirty = baseline.meta_changed()?;
+    baseline.restore_meta()?;
+    let stray_ignored = !baseline.remove_new_ignored(&git)?.is_empty();
+    let dirty = meta_dirty
+        || git.head()? != head
+        || git.status_porcelain()?.trim() != ""
+        || !git.hidden_files()?.is_empty();
+    crate::supervisor::reset_to(&git, &head)?;
+    let modified = dirty || stray_ignored;
     let (outcome, _) = ran?;
 
     let drafted = match outcome.status {
@@ -395,6 +413,15 @@ mod tests {
     /// A runner over one fake whose edit hook writes `draft` (if any) to the
     /// scratch path the prompt names.
     fn runner(draft: Option<&'static str>, status: AgentStatus) -> (RoleRunner, Arc<FakeRuntime>) {
+        runner_with(draft, status, |_| {})
+    }
+
+    /// [`runner`] whose agent also runs `extra` (e.g. to create stray files).
+    fn runner_with(
+        draft: Option<&'static str>,
+        status: AgentStatus,
+        extra: impl Fn(&AgentRequest) + Send + Sync + 'static,
+    ) -> (RoleRunner, Arc<FakeRuntime>) {
         let name = RuntimeName("fake".into());
         let spec = RuntimeSpec {
             kind: RuntimeKind::Fake,
@@ -414,6 +441,7 @@ mod tests {
             exit_code: None,
         };
         let fake = Arc::new(FakeRuntime::new(name, vec![outcome]).with_edit(move |req| {
+            extra(req);
             let Some(body) = draft else { return };
             let marker = "exactly this file, and nowhere else:";
             let path = req
@@ -529,6 +557,157 @@ scale_max = 10
                 Some("drafting fell back to template")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn workflow_role_override_picks_the_runtime_for_contract() {
+        let mk = |n: &str| {
+            let name = RuntimeName(n.into());
+            let outcome = AgentOutcome {
+                status: AgentStatus::Completed,
+                final_message: String::new(),
+                cost: None,
+                exit_code: None,
+            };
+            (
+                name.clone(),
+                Arc::new(FakeRuntime::new(name, vec![outcome])),
+            )
+        };
+        let ((n1, global), (n2, alt)) = (mk("fake"), mk("alt"));
+        let spec = RuntimeSpec {
+            kind: RuntimeKind::Fake,
+            model: None,
+            command: None,
+            prompt: None,
+            done: None,
+        };
+        let cfg = HarnessConfig {
+            runtimes: BTreeMap::from([(n1.clone(), spec.clone()), (n2.clone(), spec)]),
+            roles: RoleMap(BTreeMap::from([(Role::Contract, vec![n1])])),
+        };
+        let (g, a) = (global.clone(), alt.clone());
+        let runner = RoleRunner::new(&cfg, move |n, _| match n.0.as_str() {
+            "alt" => a.clone(),
+            _ => g.clone(),
+        })
+        .unwrap();
+        let mut wf = bug_workflow();
+        wf.roles = Some(RoleMap(BTreeMap::from([(Role::Contract, vec![n2])])));
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        draft(
+            &runner,
+            &MemStore::default(),
+            &wf,
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert_eq!(alt.calls().len(), 1);
+        assert!(global.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_ignored_files_from_the_agent_are_removed() {
+        let cwd = repo(&[("Cargo.toml", ""), (".gitignore", ".env\n")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            std::fs::write(req.cwd.join(".env"), "SECRET=1").unwrap();
+        });
+        let store = MemStore::default();
+        let c = draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert!(
+            !cwd.path().join(".env").exists(),
+            "ignored file left behind"
+        );
+        let updated = store.updated.lock().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert!(updated[0].detail.as_deref().unwrap().contains("modified"));
+        assert_eq!(c.scripts[0].name, "tests", "template, not the draft");
+    }
+
+    #[tokio::test]
+    async fn new_file_in_preexisting_ignored_dir_is_removed_by_draft() {
+        let cwd = repo(&[("Cargo.toml", ""), (".gitignore", "private/\n")]);
+        std::fs::create_dir_all(cwd.path().join("private")).unwrap();
+        std::fs::write(cwd.path().join("private/old.txt"), "keep").unwrap();
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            std::fs::write(req.cwd.join("private/new.txt"), "x").unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert!(!cwd.path().join("private/new.txt").exists());
+        assert!(cwd.path().join("private/old.txt").exists());
+        let updated = store.updated.lock().unwrap();
+        assert!(updated[0].detail.as_deref().unwrap().contains("modified"));
+    }
+
+    #[tokio::test]
+    async fn drafting_exclude_trick_file_is_removed() {
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            let exclude = req.cwd.join(".git/info/exclude");
+            let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+            text.push_str("evil.txt\n");
+            std::fs::write(&exclude, text).unwrap();
+            std::fs::write(req.cwd.join("evil.txt"), "x").unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert!(!cwd.path().join("evil.txt").exists(), "evil.txt survived");
+        let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
+        assert!(detail.contains("modified"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn drafting_skip_worktree_edit_is_discarded() {
+        let cwd = repo(&[("Cargo.toml", ""), ("a.txt", "orig")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            let g = crate::git::Git::new(&req.cwd);
+            g.run(&["update-index", "--skip-worktree", "a.txt"])
+                .unwrap();
+            std::fs::write(req.cwd.join("a.txt"), "changed").unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(cwd.path().join("a.txt")).unwrap(),
+            "orig"
+        );
+        let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
+        assert!(detail.contains("modified"), "{detail}");
     }
 
     #[tokio::test]

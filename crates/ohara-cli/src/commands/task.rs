@@ -6,7 +6,7 @@
 //! afterwards. `review` lands in a later task.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -108,11 +108,18 @@ where
         .map_err(Into::into)
 }
 
-/// `$OHARA_HOME/tasks/<id>`.
+/// `$OHARA_HOME/tasks/<id>`, always absolute: git runs from the repo while
+/// file operations resolve against the CLI's cwd, so a relative
+/// `OHARA_HOME` would otherwise split the two.
 pub(crate) fn task_dir(id: &TaskId) -> Result<PathBuf> {
-    Ok(ohara_core::paths::ohara_home()?
-        .join("tasks")
-        .join(id.to_string()))
+    task_dir_in(&ohara_core::paths::ohara_home()?, id)
+}
+
+/// [`task_dir`] for an explicit `home` (pure: no environment access).
+fn task_dir_in(home: &Path, id: &TaskId) -> Result<PathBuf> {
+    let home =
+        std::path::absolute(home).context("resolving OHARA_HOME against the current directory")?;
+    Ok(home.join("tasks").join(id.to_string()))
 }
 
 /// The task's git worktree.
@@ -284,5 +291,17 @@ pub async fn run(args: Args) -> Result<()> {
             print!("{}", view::render_task(&t, now));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_dir_is_absolute_for_a_relative_ohara_home() {
+        let dir = task_dir_in(Path::new("relative-state"), &TaskId::new()).unwrap();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(dir.starts_with(std::env::current_dir().unwrap()));
     }
 }

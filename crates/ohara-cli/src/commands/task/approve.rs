@@ -166,12 +166,16 @@ pub async fn approve(
     let pending = pending_path(id)?;
     let text = std::fs::read_to_string(&pending)
         .with_context(|| format!("reading the drafted contract {}", pending.display()))?;
-    let base = match editor {
+    let (base, now) = match editor {
         Some(ed) => {
+            let started = std::time::Instant::now();
             let edited = edit_loop(&text, &task_dir(id)?.join("contract.edit.toml"), ed)?;
             std::fs::write(&pending, edited.to_toml())?;
             std::fs::write(shown_path(id)?, edited.hash().to_string())?;
-            edited
+            // The editor may stay open for a while; time the budget from
+            // when it returns.
+            let elapsed = chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            (edited, now + elapsed)
         }
         None => {
             let parsed = Contract::parse(&text)?;
@@ -181,7 +185,7 @@ pub async fn approve(
                     "contract changed since it was shown; re-run with --edit to review: ohara task approve {id} --edit"
                 );
             }
-            parsed
+            (parsed, now)
         }
     };
 
@@ -207,6 +211,13 @@ pub async fn approve(
     let task_id = *id;
     let frozen =
         blocking(move || freeze_or_recover(&Git::new(&worktree), &task_id, &contract)).await?;
+    if frozen.budget.deadline.0 <= now {
+        bail!(expired_freeze_message(
+            id,
+            frozen.budget.deadline.0,
+            &worktree_path(id)?
+        ));
+    }
 
     let cost_ceiling = tighter_ceiling(
         task.cost_ceiling,
@@ -235,4 +246,47 @@ pub async fn approve(
         bail!("task {id} was stopped during approval (it is {state})");
     }
     Ok(running)
+}
+
+/// Single-quote `text` for a POSIX shell, so a pasted command survives spaces
+/// and quotes in it.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The error for a frozen contract whose deadline has already passed, with a
+/// copy-pasteable command to delete the stale freeze.
+fn expired_freeze_message(id: &TaskId, deadline: DateTime<Utc>, worktree: &Path) -> String {
+    let worktree = shell_quote(&worktree.to_string_lossy());
+    format!(
+        "task {id}: the deadline frozen by an earlier attempt ({deadline}) has already passed; \
+         delete {} (git -C {worktree} update-ref -d {}) and approve again",
+        ref_name(id),
+        ref_name(id),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_survives_spaces_and_single_quotes() {
+        assert_eq!(shell_quote("/tmp/ohara state"), "'/tmp/ohara state'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn recovery_command_quotes_the_worktree_path() {
+        let id = TaskId::new();
+        let msg = expired_freeze_message(
+            &id,
+            Utc::now(),
+            Path::new("/tmp/ohara state/o'brien/worktree"),
+        );
+        assert!(
+            msg.contains(r"git -C '/tmp/ohara state/o'\''brien/worktree' update-ref -d"),
+            "{msg}"
+        );
+    }
 }
