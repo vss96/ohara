@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
-use ohara_core::task::{CostCents, Deadline, Outcome, TaskId, TaskRecord, TaskState, TaskStore};
+use ohara_core::task::{
+    CostCents, Deadline, Outcome, StateChange, TaskId, TaskRecord, TaskState, TaskStore,
+};
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::draft::draft_contract;
 use ohara_harness::git::Git;
@@ -33,13 +35,15 @@ fn branch_for(id: &TaskId) -> String {
 }
 
 async fn abort(store: &dyn TaskStore, task: &TaskRecord, why: &str) -> Result<()> {
-    let record = TaskRecord {
-        state: TaskState::Aborted,
+    let change = StateChange {
+        to: TaskState::Aborted,
         finished_at: Some(Utc::now()),
         detail: Some(why.to_string()),
-        ..task.clone()
+        heartbeat_at: None,
     };
-    store.update_task(&record).await?;
+    // A task stopped meanwhile stays stopped.
+    let from = [TaskState::Drafting, TaskState::AwaitingApproval];
+    store.set_state_if(&task.id, &from, &change).await?;
     Ok(())
 }
 
@@ -118,9 +122,11 @@ async fn build(
     let ready = TaskRecord {
         state: TaskState::AwaitingApproval,
         detail,
-        ..latest
+        ..latest.clone()
     };
-    store.update_task(&ready).await?;
+    if !store.update_task_if(&ready, TaskState::Drafting).await? {
+        bail!("task {id} was stopped while drafting");
+    }
     Ok(ready)
 }
 

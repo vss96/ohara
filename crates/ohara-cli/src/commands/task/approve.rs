@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use ohara_core::task::{
-    ContractHash, CostCents, Deadline, StateChange, TaskId, TaskRecord, TaskState, TaskStore,
+    ContractHash, CostCents, Deadline, TaskId, TaskRecord, TaskState, TaskStore,
 };
 use ohara_harness::contract::freeze::{freeze, load_frozen};
 use ohara_harness::contract::Contract;
@@ -200,36 +200,32 @@ pub async fn approve(
     let frozen =
         blocking(move || freeze_or_recover(&Git::new(&worktree), &task_id, &contract)).await?;
 
-    // Record the approval while still awaiting it, then move to Running by
-    // compare-and-set so a concurrent `stop` is never overwritten.
     let from_contract = frozen.budget.cost_ceiling_cents.map(CostCents);
     let cost_ceiling = match (task.cost_ceiling, from_contract) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    let approved = TaskRecord {
+    // One guarded write: it applies only while the task still awaits
+    // approval, so a `stop` during `$EDITOR` or the freeze is never reverted.
+    let running = TaskRecord {
+        state: TaskState::Running,
         cost_ceiling,
         deadline: frozen.budget.deadline,
         contract_hash: Some(frozen.hash()),
+        heartbeat_at: Some(now),
         detail: note,
         ..task
     };
-    store.update_task(&approved).await?;
-    let start = StateChange {
-        to: TaskState::Running,
-        finished_at: None,
-        detail: None,
-        heartbeat_at: Some(now),
-    };
     if !store
-        .set_state_if(id, &[TaskState::AwaitingApproval], &start)
+        .update_task_if(&running, TaskState::AwaitingApproval)
         .await?
     {
-        bail!("task {id} changed state during approval");
+        let state = store
+            .get_task(id)
+            .await?
+            .map(|t| t.state.as_str())
+            .unwrap_or("gone");
+        bail!("task {id} was stopped during approval (it is {state})");
     }
-    Ok(TaskRecord {
-        state: TaskState::Running,
-        heartbeat_at: Some(now),
-        ..approved
-    })
+    Ok(running)
 }

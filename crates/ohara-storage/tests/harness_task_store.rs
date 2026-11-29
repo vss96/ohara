@@ -331,3 +331,24 @@ async fn column_scoped_writes_leave_other_columns_alone() {
     assert_eq!(got.heartbeat_at, None);
     assert!(s.set_round(&TaskId::new(), 1).await.is_err());
 }
+
+#[tokio::test]
+async fn update_task_if_applies_only_from_the_expected_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(&dir).await;
+    let t = task(1_000);
+    s.create_task(&t).await.unwrap();
+    let ready = TaskRecord {
+        state: TaskState::AwaitingApproval,
+        detail: Some("drafted".into()),
+        ..t.clone()
+    };
+    assert!(s.update_task_if(&ready, TaskState::Drafting).await.unwrap());
+    assert_eq!(s.get_task(&t.id).await.unwrap(), Some(ready.clone()));
+    let stale = TaskRecord {
+        state: TaskState::Running,
+        ..ready.clone()
+    };
+    assert!(!s.update_task_if(&stale, TaskState::Drafting).await.unwrap());
+    assert_eq!(s.get_task(&t.id).await.unwrap(), Some(ready));
+}

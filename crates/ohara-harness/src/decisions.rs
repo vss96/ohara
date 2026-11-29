@@ -331,6 +331,13 @@ mod tests {
 
     #[async_trait]
     impl TaskStore for MemStore {
+        async fn update_task_if(
+            &self,
+            _: &TaskRecord,
+            _: ohara_core::task::TaskState,
+        ) -> ohara_core::Result<bool> {
+            Ok(true)
+        }
         async fn set_state_if(
             &self,
             _: &ohara_core::task::TaskId,

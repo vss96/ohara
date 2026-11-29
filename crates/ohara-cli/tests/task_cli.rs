@@ -330,6 +330,17 @@ impl TaskStore for Flaky<'_> {
         }
         self.inner.set_state_if(id, expected, change).await
     }
+    async fn update_task_if(
+        &self,
+        t: &TaskRecord,
+        expected: TaskState,
+    ) -> ohara_core::Result<bool> {
+        let running = t.state == TaskState::Running;
+        if running && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ohara_core::OhraError::Storage("injected failure".into()));
+        }
+        self.inner.update_task_if(t, expected).await
+    }
     async fn add_cost(&self, id: &TaskId, delta: CostCents) -> ohara_core::Result<()> {
         self.inner.add_cost(id, delta).await
     }

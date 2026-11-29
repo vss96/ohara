@@ -203,6 +203,21 @@ impl TaskStore for MemStore {
         }
         Ok(true)
     }
+    async fn update_task_if(
+        &self,
+        t: &TaskRecord,
+        expected: TaskState,
+    ) -> ohara_core::Result<bool> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let Some(slot) = tasks
+            .iter_mut()
+            .find(|x| x.id == t.id && x.state == expected)
+        else {
+            return Ok(false);
+        };
+        *slot = t.clone();
+        Ok(true)
+    }
     async fn add_cost(&self, id: &TaskId, delta: CostCents) -> ohara_core::Result<()> {
         self.edit_task(id, |t| t.cost_spent = CostCents(t.cost_spent.0 + delta.0));
         Ok(())

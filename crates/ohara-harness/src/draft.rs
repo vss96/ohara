@@ -268,7 +268,13 @@ pub(crate) async fn draft_in(
                 detail: Some(parts.join("; ")),
                 ..task.clone()
             };
-            store.update_task(&record).await?;
+            // Guarded: a `stop` during drafting must not be reverted.
+            if !store.update_task_if(&record, task.state).await? {
+                return Err(Error::Runtime(format!(
+                    "task {} was stopped while drafting",
+                    task.id
+                )));
+            }
             Ok(fallback)
         }
     }
@@ -293,6 +299,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TaskStore for MemStore {
+        async fn update_task_if(
+            &self,
+            t: &TaskRecord,
+            _: ohara_core::task::TaskState,
+        ) -> ohara_core::Result<bool> {
+            self.updated.lock().unwrap().push(t.clone());
+            Ok(true)
+        }
         async fn set_state_if(
             &self,
             _: &ohara_core::task::TaskId,

@@ -291,6 +291,10 @@ pub trait TaskStore: Send + Sync {
         expected: &[TaskState],
         change: &StateChange,
     ) -> Result<bool>;
+    /// Replace the whole row with `t`, but only while the stored state is
+    /// still `expected`. Returns whether it applied. For flows that hold a
+    /// row across slow work (drafting, `$EDITOR`): a `stop` meanwhile wins.
+    async fn update_task_if(&self, t: &TaskRecord, expected: TaskState) -> Result<bool>;
     /// Add `delta` to `cost_spent` (column-scoped).
     async fn add_cost(&self, id: &TaskId, delta: CostCents) -> Result<()>;
     /// Set the current round (column-scoped).

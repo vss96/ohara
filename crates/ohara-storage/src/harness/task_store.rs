@@ -283,6 +283,38 @@ impl TaskStore for SqliteTaskStore {
             .await
     }
 
+    async fn update_task_if(&self, t: &TaskRecord, expected: TaskState) -> Result<bool> {
+        let t = t.clone();
+        let expected = enum_str(&expected).map_err(|e| OhraError::Storage(e.to_string()))?;
+        self.write(move |tx| {
+            let sql = format!("UPDATE task SET {UPSERT_TASK_SET} WHERE id=?1 AND state=?17");
+            let changed = tx.execute(
+                &sql,
+                params![
+                    t.id.to_string(),
+                    t.outcome.0,
+                    t.workflow,
+                    path_str(&t.repo_root),
+                    t.base_sha,
+                    t.branch,
+                    enum_str(&t.state)?,
+                    to_ms(t.deadline.0),
+                    t.cost_ceiling.map(cents).transpose()?,
+                    cents(t.cost_spent)?,
+                    t.contract_hash.map(|h| h.to_string()),
+                    t.heartbeat_at.map(to_ms),
+                    t.round,
+                    to_ms(t.created_at),
+                    t.finished_at.map(to_ms),
+                    t.detail,
+                    expected,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
     async fn add_cost(&self, id: &TaskId, delta: CostCents) -> Result<()> {
         let (id, delta) = (
             id.to_string(),
