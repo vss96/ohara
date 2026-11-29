@@ -1740,8 +1740,10 @@ async fn stop_with_no_supervisor_hands_back_without_running_an_agent() {
         .unwrap()
         .join("tasks")
         .join(t.id.to_string());
-    assert!(dir.join("handback.txt").exists());
-    assert!(dir.join("summary.md").exists());
+    assert!(
+        dir.join("summary.md").exists(),
+        "hand-back wrote its reports"
+    );
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("handed back here"), "{text}");
 

@@ -80,8 +80,9 @@ pub enum TaskCmd {
         #[arg(long)]
         edit: bool,
     },
-    /// Stop a task; a running supervisor hands back at the last checkpoint
-    /// (an interrupted one hands back on `resume`).
+    /// Stop a task and hand back its last checkpoint: a running supervisor
+    /// does it; for an interrupted task `stop` does it itself, running no
+    /// agent.
     Stop {
         /// Task id.
         id: String,
@@ -367,9 +368,8 @@ pub async fn run(args: Args) -> Result<()> {
         }
         Some(TaskCmd::Stop { id }) => {
             let id: TaskId = id.parse()?;
-            let before = get(&store, &id.to_string()).await?;
-            supervise::stop(&*store, &id, now).await?;
-            println!("{}", supervise::stop_message(&before, now));
+            let mut out = std::io::stdout();
+            supervise::stop_and_hand_back(store, config_runner()?, &id, now, &mut out).await?;
             Ok(())
         }
         Some(TaskCmd::Resume { id }) => {

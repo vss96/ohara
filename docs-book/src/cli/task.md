@@ -166,14 +166,22 @@ fsmonitor, so a hook an agent planted never runs inside the harness.
 notices within about 5 seconds, even in the middle of a long build: it
 kills the builder and every process it started, discards the unfinished
 round and hands back at the last checkpoint. When no supervisor is running
-the task (it shows `interrupted`), `stop` says so: nothing is handed back
-until you run `ohara task resume <ID>`. Stopping a task that was never
-approved just ends it.
+the task (it shows `interrupted`), `stop` hands it back itself: it undoes
+the round that was cut short and delivers the last checkpoint, without
+starting a round or running any agent. If an agent from the dead
+supervisor is still running, `stop` marks the task `stopped`, prints the
+`kill -- -<pgid>` command, and hands back when you run `stop` again.
+Stopping a task that was never approved just ends it.
 
 Ctrl-C, SIGTERM (`kill`) or SIGHUP (the terminal closed) in the foreground
 supervisor stops the task at once: the builder and every process it
 started are killed and the task is marked `stopped` (detail
-`interrupted`).
+`interrupted`). Nothing is handed back then; run `ohara task stop <ID>` to
+hand back its last checkpoint, or `ohara task resume <ID>` to carry on.
+
+The same signals at the `Approve? [y/e(dit)/n]` prompt end `ohara task`
+and leave the task `awaiting_approval` with the note `approval prompt
+interrupted`; approve it later with `ohara task approve <ID>`.
 
 While an agent runs, its process group id is kept in a `<log>.pgid` file
 next to its transcript under the task directory.
@@ -194,7 +202,9 @@ checkpoint is checked first and its decisions are settled; otherwise a new
 round starts. Completed rounds are never re-run. A task whose deadline has
 passed (for example an overnight run whose supervisor died) is resumed
 straight into hand-back: its last checkpoint is delivered and it ends
-`timed_out`. A task that was never approved cannot be resumed. It refuses any task, stopped or not, whose heartbeat is younger
+`timed_out`. A task that was never approved cannot be resumed. `resume`
+starts new rounds, so to end a task use `stop`, not `resume`. It refuses
+any task, stopped or not, whose heartbeat is younger
 than 60 seconds: a stopped supervisor may still be finishing a build. A
 supervisor that handed back cleanly has cleared its heartbeat, so its task
 can be resumed at once.
