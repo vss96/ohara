@@ -11,13 +11,18 @@ resuming, listing and showing tasks.
 ## Usage
 
 ```
-ohara task "<outcome>" (--for <DURATION> | --until <TIME>) [--workflow <NAME>] [--repo <PATH>] [--detach]
+ohara task "<outcome>" (--for <DURATION> | --until <TIME>) [--workflow <NAME>] [--repo <PATH>]
+           [--max-cost <CENTS|$DOLLARS>] [--push] [--detach]
 ohara task approve <ID> [--edit]
 ohara task stop <ID>
 ohara task resume <ID>
 ohara task list [--json]
 ohara task show <ID> [--json]
+ohara task review <ID> [--json <FILE>]
 ```
+
+Runtimes, roles and the default cost ceiling are set in
+`$OHARA_HOME/config.toml`: see [Task configuration](./task-config.md).
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -25,19 +30,29 @@ ohara task show <ID> [--json]
 | `--until` | | Absolute deadline: an RFC 3339 timestamp, or `HH:MM` today in local time. A time in the past is an error. |
 | `--workflow` | `feature` | Workflow template (`$OHARA_HOME/workflows/<name>.toml`; starters `feature`, `bug`, `research` are seeded on first use). |
 | `--repo` | `.` | Repository to work on. |
+| `--max-cost` | `[budget] cost_ceiling_cents` from the config, else none | Cost ceiling: cents (`500`) or dollars (`'$5'`, `'$5.25'`). See [Task configuration](./task-config.md#cost-ceiling). |
+| `--push` | off | Let hand-back push the increment branches and open draft PRs (see [Hand-back](#hand-back)). Without it nothing leaves your machine. |
 | `--detach` | off | Draft the contract and exit; approve later with `ohara task approve <ID>`. |
 
 ## What creating a task does
 
-1. Records the task and creates a worktree at
-   `$OHARA_HOME/tasks/<ID>/worktree` on branch `ohara/<id>`, starting at
-   the repo's current `HEAD`.
+1. Records the task (with the branch your checkout is on) and creates a
+   worktree at `$OHARA_HOME/tasks/<ID>/worktree` on branch `ohara/<id>`,
+   starting at the repo's current `HEAD`.
 2. Has the configured contract agent adapt the workflow's template to the
    repo, inside that worktree. If the draft is unusable, the template is
-   used and the task's detail says so.
+   used and the task's detail says so. Anything the agent changes in the
+   worktree is discarded, including a switch to another branch (even one
+   at the same commit). The drafting run's reported cost counts toward the
+   task's spend.
 3. Prints the contract (TOML) and waits for `Approve? [y/e(dit)/n]`:
    `y` approves, `e` opens `$EDITOR` and re-validates on save, `n` leaves
    the task awaiting approval.
+
+Ctrl-C, SIGTERM or SIGHUP while the contract is drafted kills the drafting
+agent and every process it started, marks the task `aborted` (detail
+`create failed: interrupted while drafting`) and removes its worktree and
+branch.
 
 ## Approving
 
@@ -48,6 +63,22 @@ deadline (`--for` counts from this moment), and moves the task to
 task's final deadline. A contract with no scripts is refused unless the
 workflow is `research`: with nothing to run, nothing could verify the
 work. Supply scripts with `--edit`.
+
+Approval also protects the files the scripts run: every tracked file a
+script names (`python check_totals.py`, `./scripts/check.sh`, the value of
+`--manifest-path=sub/Cargo.toml`) is added to the frozen contract's
+`protected_paths`, so a builder cannot pass a check by rewriting it. Names
+are protected literally (`check[ab].py` protects only that file). A tracked
+symlink protects its target too. Approval fails, naming the file, when a
+script file is a link to another link, to a directory or to something
+outside the worktree, or is reached through a symlinked directory: name
+the real file instead. Files that do not exist yet (outputs such as
+`done.txt`) are not added.
+
+Script arguments are read exactly. Inside a shell's `-c` string
+(`sh -c "…"`) file names are picked out on a best-effort basis only (there
+is no shell parser, and a `cd` in the string is not followed), so name the
+files a check depends on as their own argv elements where you can.
 
 `approve` (without `--edit`) refuses a contract that differs from the one
 that was shown at creation; use `--edit` to review it. It prints the
@@ -72,13 +103,40 @@ starting from the last checkpoint on the task branch:
    each failing script's log, 40 lines each) and the decisions settled so
    far, and is asked to record each choice the contract did not force with
    `propose_decision`.
-2. **Guard.** Changes to protected paths or the contract, weakened tests,
-   or changes to git metadata (`info/exclude`, the repository `config`,
-   the worktree's `config.worktree`) discard the round: the metadata is
-   restored, the worktree is reset to the checkpoint and the round's
-   decisions are rejected (`guard: …`).
-3. **Commit.** The work becomes the checkpoint commit `ohara: round <n>`.
-   A worktree that is not clean afterwards, or files hidden from git with
+2. **Guard.** The round is discarded (`guard: …`): the worktree is reset to
+   the checkpoint, tainted git metadata is restored and the round's
+   decisions are rejected, when the builder
+   - changed a protected path: the contract's own list, the contract
+     itself, `.ohara/`, a build manifest or test-runner config at any
+     depth, whether edited, deleted or newly created (`Cargo.toml`,
+     `.cargo/`, `rust-toolchain[.toml]`, `package.json`,
+     `pnpm-workspace.yaml`, `.npmrc`, `tsconfig*.json`, `jest.config.*`,
+     `vitest.config.*`, `vite.config.*`, `babel.config.*`, `.babelrc*`,
+     `pyproject.toml`, `setup.py`, `setup.cfg`, `tox.ini`, `pytest.ini`,
+     `conftest.py`, `noxfile.py`, `Makefile`, `GNUmakefile`, `justfile`,
+     `CMakeLists.txt`), or an existing lockfile (`Cargo.lock`,
+     `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`,
+     `uv.lock`, `Pipfile.lock`; creating one is allowed). A task that needs
+     a new dependency or package therefore cannot add it itself in phase
+     1: add it before creating the task;
+   - weakened tests;
+   - changed `info/exclude`, or an execution-relevant key of the shared
+     repository `config` or the worktree's `config.worktree`: hooks,
+     fsmonitor, pager, editor, `sshCommand`, `askPass`, attributes and
+     excludes files, filter / diff / merge drivers, `include` /
+     `includeIf`, aliases, credential helpers, signing programs, `url.*`
+     rewrites, `protocol.*` and remote upload/receive-pack programs. The
+     task's worktree shares `config` with your own checkout, so anything
+     else you change there while a task runs (`git push -u`, `git remote
+     add`, `gh repo set-default`, …) is left alone and does not discard
+     the round; when a round is discarded, only those keys are restored;
+   - moved `HEAD` off the task branch (`git switch`, `git checkout`).
+3. **Commit.** The checkpoint `ohara: round <n>` is a harness commit of the
+   guarded tree on top of the previous checkpoint (`git commit-tree`), and
+   the task branch is moved to it with a compare-and-set `update-ref`. A
+   builder's own commits never become part of the task's history, and the
+   harness never commits to, or resets, a branch other than its own. A
+   worktree that is not clean afterwards, or files hidden from git with
    `skip-worktree`/`assume-unchanged`, also discard the round.
 4. **Check.** Ignored files the builder created are removed first (caches
    under `target/`, `node_modules/` and `.venv/` are kept), so the check
@@ -89,7 +147,9 @@ starting from the last checkpoint on the task branch:
 The task ends `timed_out` when its deadline passes (detail `deadline`; a
 builder still running then is killed, with every process it started) or
 when reported agent cost reaches the cost ceiling, the tighter of the
-task's and the contract's (detail `cost ceiling`). Either way the branch is
+task's and the contract's (detail `cost ceiling`). The ceiling is checked
+between phases and every 5 seconds during a build; see
+[Task configuration](./task-config.md#cost-ceiling) for what counts. Either way the branch is
 left at the last checkpoint and any unfinished round is discarded. A check
 that cannot run, or a frozen contract that no longer matches its approved
 hash, ends the task `aborted` with the reason in its detail.
@@ -103,33 +163,48 @@ Every git command the harness itself runs disables repository hooks and
 fsmonitor, so a hook an agent planted never runs inside the harness.
 
 `ohara task stop <ID>` marks the task `stopped`. A running supervisor
-notices between phases, discards the unfinished round and hands back at
-the last checkpoint. Ctrl-C in the foreground supervisor stops the task at
-once: the builder and every process it started are killed and the task is
-marked `stopped` (detail `interrupted`).
+notices within about 5 seconds, even in the middle of a long build: it
+kills the builder and every process it started, discards the unfinished
+round and hands back at the last checkpoint. When no supervisor is running
+the task (it shows `interrupted`), `stop` says so: nothing is handed back
+until you run `ohara task resume <ID>`. Stopping a task that was never
+approved just ends it.
+
+Ctrl-C, SIGTERM (`kill`) or SIGHUP (the terminal closed) in the foreground
+supervisor stops the task at once: the builder and every process it
+started are killed and the task is marked `stopped` (detail
+`interrupted`).
+
+While an agent runs, its process group id is kept in a `<log>.pgid` file
+next to its transcript under the task directory.
 
 > **Phase 1 limitation:** if `ohara` itself is killed with SIGKILL (or
 > crashes hard), it cannot clean up, and an agent it started may keep
-> running as an orphan. The task then shows `interrupted` after 60 seconds;
-> check for leftover agent processes before resuming.
+> running as an orphan. The task then shows `interrupted` after 60 seconds.
+> `resume` refuses while such an agent's process group is still alive and
+> prints the `kill -- -<pgid>` command that ends it.
 
 `ohara task resume <ID>` continues an `interrupted` task (its supervisor
-died) or a `stopped` one whose deadline has not passed. It first undoes
-the round that was cut short (git metadata restored, ignored files it
-created removed, from the baseline saved at that round's start), resets
-the worktree to the newest checkpoint, marks steps the dead supervisor left
-running as aborted, and starts a new round; completed rounds are never
-re-run. It refuses any task, stopped or not, whose heartbeat is younger
+died) or a `stopped` one. It first undoes the round that was cut short
+(git metadata restored, ignored files it created removed, from the
+baseline saved at that round's start), resets the worktree to the newest
+checkpoint, and marks steps the dead supervisor left running as aborted.
+If the newest checkpoint was committed but its check never finished, that
+checkpoint is checked first and its decisions are settled; otherwise a new
+round starts. Completed rounds are never re-run. A task whose deadline has
+passed (for example an overnight run whose supervisor died) is resumed
+straight into hand-back: its last checkpoint is delivered and it ends
+`timed_out`. A task that was never approved cannot be resumed. It refuses any task, stopped or not, whose heartbeat is younger
 than 60 seconds: a stopped supervisor may still be finishing a build. A
 supervisor that handed back cleanly has cleared its heartbeat, so its task
 can be resumed at once.
 
 ### Phase 1 limitations
 
-- Ignored files are tracked per path as `git ls-files --directory` reports
-  them, so new files inside a directory that was already ignored before
-  the round (and anything under the kept caches `target/`,
-  `node_modules/`, `.venv/`) are not removed before the check.
+- Anything under the kept caches `target/`, `node_modules/` and `.venv/`
+  survives into the check; other ignored files the builder created are
+  removed, including new files inside directories that were already
+  ignored.
 - After Ctrl-C, a heartbeat write already in flight can land just after
   the supervisor clears it; `resume` may then refuse the task for up to
   60 seconds.
@@ -164,8 +239,8 @@ hands back. Everything it writes lands under `$OHARA_HOME/tasks/<ID>/`:
 - `summary.md`: the hand-back summary, built from the task's records
   (outcome and state, time and cost, script results, rubric criteria marked
   "not scored in phase 1", the decision trail most consequential first,
-  rejected decisions with reasons, failovers, and what was not done on a
-  timeout).
+  rejected decisions with reasons, failovers, runtimes whose cost was
+  unknown, and what was not done on a timeout).
 - `review.html`: a self-contained page (inline CSS and JS, no network
   access, light and dark themes) showing the same records. Open it in a
   browser; it is read-only.
@@ -179,11 +254,17 @@ hands back. Everything it writes lands under `$OHARA_HOME/tasks/<ID>/`:
   review` can regenerate the reports.
 
 Nothing leaves your machine unless the task was created with `--push`. Then
-hand-back pushes each increment branch to `origin` and opens a draft PR
-(stacked: the first against the repository's default branch, each later one
-against the previous increment), provided `origin` is on github.com and
-`git` and `gh` credentials work. If a push or `gh` call fails, the
-remaining commands are left in `handback.txt`.
+hand-back pushes each increment branch to `origin` and opens a draft PR,
+provided `origin` is on github.com, `git` and `gh` credentials work, and
+the task's base commit is already on `origin` (some remote-tracking branch
+`origin/…` contains it). The PRs are stacked: the first targets the remote
+branch holding the base (the upstream of the branch you created the task
+from, else the repository's default branch), each later one the previous
+increment. If the base is not on `origin`, pushing increment 1 would also
+publish your unpushed commits below it, so nothing is pushed: the commands
+stay in `handback.txt` with a note, for you to run once the base is pushed.
+If a push or `gh` call fails, the remaining commands are left in
+`handback.txt`.
 
 PR text is built by the harness, not by agents: the title is
 `ohara: <outcome first line> (part n/N)` and the body is the increment's

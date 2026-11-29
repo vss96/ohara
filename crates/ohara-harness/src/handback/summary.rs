@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use ohara_core::task::decision::{CostIfWrong, DecisionId, DecisionRecord, DecisionState};
-use ohara_core::task::{StepRecord, TaskRecord, TaskState};
+use ohara_core::task::{StepRecord, StepState, TaskRecord, TaskState};
 
 use super::Delivery;
 use crate::contract::check::SavedCheck;
@@ -189,6 +189,21 @@ fn header(task: &TaskRecord, steps: &[StepRecord], out: &mut String) {
         None => "no ceiling".to_string(),
     };
     let _ = writeln!(out, "- Cost: {} cents used, {ceiling}", task.cost_spent.0);
+    let mut unknown: Vec<&str> = steps
+        .iter()
+        .filter(|s| s.cost.is_none() && s.state != StepState::Running)
+        .map(|s| s.runtime.0.as_str())
+        .filter(|r| !r.is_empty())
+        .collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    if !unknown.is_empty() {
+        let _ = writeln!(
+            out,
+            "- Cost unknown for: {} (these runtimes report no cost, so the spend above and the ceiling do not count them)",
+            unknown.join(", ")
+        );
+    }
 }
 
 fn scripts(check: Option<&SavedCheck>, out: &mut String) {
@@ -447,6 +462,27 @@ mod tests {
             });
             assert!(!live, "{kw} still live in {out}");
         }
+    }
+
+    #[test]
+    fn summary_says_which_runtimes_reported_no_cost() {
+        let t = task(TaskState::Succeeded);
+        let priced = StepRecord {
+            cost: Some(ohara_core::task::CostCents(5)),
+            ..step(&t, 0, "claude", None)
+        };
+        let unpriced = step(&t, 1, "my-generic", None);
+        let md = summary(&t, &[priced, unpriced], &[], Some(&report()), &[], &[]);
+        assert!(md.contains("Cost unknown"), "{md}");
+        assert!(md.contains("my-generic"), "{md}");
+        assert!(!md.contains("unknown for claude"), "{md}");
+        let t2 = task(TaskState::Succeeded);
+        let only = StepRecord {
+            cost: Some(ohara_core::task::CostCents(5)),
+            ..step(&t2, 0, "claude", None)
+        };
+        let md = summary(&t2, &[only], &[], Some(&report()), &[], &[]);
+        assert!(!md.contains("Cost unknown"), "{md}");
     }
 
     #[test]

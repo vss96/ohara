@@ -279,13 +279,20 @@ judge, reviewer and contract drafter.
   own.
 
 ```toml
-[runtimes.claude]  kind = "claude-code"
-[runtimes.codex]   kind = "codex"
-[runtimes.agy]     kind = "agy"        # model = "..." optional
-[runtimes.local]   kind = "generic"
-  command = ["my-agent", "--yes", "{prompt}"]
-  prompt = "arg"
-  done = { exit_code = 0 }
+[runtimes.claude]
+kind = "claude-code"
+
+[runtimes.codex]
+kind = "codex"
+
+[runtimes.agy]
+kind = "agy"                       # model = "..." optional
+
+[runtimes.local]
+kind = "generic"
+command = ["my-agent", "--yes", "{prompt}"]
+prompt = "arg"
+done = { exit_code = 0 }
 
 [roles]
 planner  = ["claude", "codex"]     # first is primary; the rest are the failover order
@@ -521,6 +528,16 @@ Rules:
   with a per-launch token. No remote access.
 - **Static fallback.** At hand-back, a self-contained HTML copy of the
   review is written to the run directory.
+- **Sandbox gate before distribution.** Phase 1 runs agents, contract
+  scripts and decision assumption checks unsandboxed (§15). Before the app
+  is handed to other people, the phase-2 sandbox must cover all three, and
+  checks must be sandboxed at least as tightly as the strictest runtime in
+  use. The R15 caveat applies until then: assumption checks run by the
+  supervisor (argv only, cleared environment, worktree cwd, deadline)
+  already exceed the authority of a `codex` agent, which runs under
+  codex's own `--sandbox`; `claude` and `agy` agents run with skipped
+  permissions, so for them the checks add nothing. A check proposed by a
+  codex agent can therefore do what that agent itself could not.
 
 ## 13. Supervisor phases as data
 

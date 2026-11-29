@@ -60,6 +60,10 @@ pub struct Args {
     /// and `gh` credentials). Without it, only local branches are created.
     #[arg(long)]
     pub push: bool,
+    /// Cost ceiling: cents (`500`) or dollars (`$5`, `$5.25`). Defaults to
+    /// `[budget] cost_ceiling_cents` in `$OHARA_HOME/config.toml`.
+    #[arg(long, value_name = "CENTS|$DOLLARS")]
+    pub max_cost: Option<String>,
     /// Manage existing tasks.
     #[command(subcommand)]
     pub command: Option<TaskCmd>,
@@ -197,12 +201,17 @@ pub async fn create_flow(
         bail!("give an outcome: ohara task \"<outcome>\" --for 2h");
     };
     let budget = resolve_budget(&args, now)?;
+    let max_cost = match &args.max_cost {
+        Some(c) => Some(clock::parse_cost(c)?),
+        None => HarnessConfig::default_cost_ceiling_default()?,
+    };
     let opts = CreateOpts {
         outcome,
         budget,
         workflow: args.workflow,
         repo: args.repo,
         push: args.push,
+        max_cost,
     };
     let task = create::create_until(store, runner, opts, now, supervise::shutdown()).await?;
     writeln!(out, "task {} drafted", task.id)?;

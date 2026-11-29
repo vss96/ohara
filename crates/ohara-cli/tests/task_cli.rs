@@ -8,8 +8,8 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
-use ohara_cli::commands::task::approve::{approval_report, approve};
-use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
+use ohara_cli::commands::task::approve::{approval_report, approve, load_frozen_contract};
+use ohara_cli::commands::task::clock::{parse_cost, parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, create_until, CreateOpts};
 use ohara_cli::commands::task::review::{apply_json, regenerate_reports, review_interactive};
 use ohara_cli::commands::task::supervise::{
@@ -106,6 +106,7 @@ fn opts(env: &Env, budget: Budget) -> CreateOpts {
         workflow: "feature".into(),
         repo: env.repo.path().to_path_buf(),
         push: false,
+        max_cost: None,
     }
 }
 
@@ -1530,4 +1531,118 @@ async fn resume_refuses_while_an_agent_group_still_runs() {
     assert!(err.to_string().contains("still running"), "{err}");
     let resumed = prepare_resume(&env.store, &t.id, now + Duration::seconds(120)).await;
     assert!(resumed.is_ok(), "{resumed:?}");
+}
+
+// ------------------------------------------------------- cost (I6)
+
+#[test]
+fn max_cost_takes_cents_or_dollars() {
+    assert_eq!(parse_cost("500").unwrap(), CostCents(500));
+    assert_eq!(parse_cost("$5").unwrap(), CostCents(500));
+    assert_eq!(parse_cost("$5.25").unwrap(), CostCents(525));
+    assert_eq!(parse_cost("$0.5").unwrap(), CostCents(50));
+    for bad in ["0", "$0", "", "$", "5.5", "$1.234", "-3", "abc", "$1e3"] {
+        assert!(parse_cost(bad).is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn max_cost_flag_sets_the_ceiling_and_config_supplies_a_default() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let home = ohara_core::paths::ohara_home().unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[budget]\ncost_ceiling_cents = 900\n",
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let args = parse_task(&[
+        "add a retry helper",
+        "--for",
+        "1h",
+        "--detach",
+        "--repo",
+        env.repo.path().to_str().unwrap(),
+        "--max-cost",
+        "$2.50",
+    ])
+    .unwrap();
+    let mut never = |_: &str| -> anyhow::Result<String> { panic!("no prompt") };
+    let t = create_flow(
+        &env.store,
+        &env.runner,
+        args,
+        Utc::now(),
+        &mut out,
+        &mut never,
+    )
+    .await
+    .unwrap();
+    assert_eq!(t.cost_ceiling, Some(CostCents(250)));
+    let pending = std::fs::read_to_string(pending_file(&t)).unwrap();
+    assert!(pending.contains("cost_ceiling_cents = 250"), "{pending}");
+
+    let args = parse_task(&[
+        "add a retry helper",
+        "--for",
+        "1h",
+        "--detach",
+        "--repo",
+        env.repo.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    let t = create_flow(
+        &env.store,
+        &env.runner,
+        args,
+        Utc::now(),
+        &mut out,
+        &mut never,
+    )
+    .await
+    .unwrap();
+    assert_eq!(t.cost_ceiling, Some(CostCents(900)), "config default");
+}
+
+// ------------------------------------------- script files (I9)
+
+#[tokio::test]
+async fn approve_protects_the_files_the_scripts_run() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    std::fs::write(env.repo.path().join("check.sh"), "exit 0\n").unwrap();
+    git(env.repo.path(), &["add", "check.sh"]);
+    git(env.repo.path(), &["commit", "-q", "-m", "check"]);
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    let pending = pending_file(&t);
+    let text = std::fs::read_to_string(&pending).unwrap();
+    let mut c = ohara_harness::contract::Contract::parse(&text).unwrap();
+    c.scripts[0].run = vec![
+        "sh".into(),
+        "-c".into(),
+        "./check.sh && test -f out.txt".into(),
+    ];
+    std::fs::write(&pending, c.to_toml()).unwrap();
+    std::fs::write(
+        pending.with_file_name("contract.shown"),
+        c.hash().to_string(),
+    )
+    .unwrap();
+    let approved = approve(&env.store, &t.id, now, None).await.unwrap();
+    let frozen = load_frozen_contract(&approved).await.unwrap();
+    assert!(
+        frozen.protected_paths.iter().any(|p| p == "check.sh"),
+        "{:?}",
+        frozen.protected_paths
+    );
+    assert!(!frozen.protected_paths.iter().any(|p| p == "out.txt"));
 }

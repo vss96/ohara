@@ -3,7 +3,7 @@
 use chrono::Utc;
 use ohara_core::task::{CostCents, Role, RuntimeName, StepRecord, StepState};
 
-use super::clock::DEADLINE;
+use super::clock::{COST_CEILING, DEADLINE};
 use super::deliver::LAST_CHECK;
 use super::isolation::Baseline;
 use super::resume::BASELINE_FILE;
@@ -139,17 +139,19 @@ impl Supervisor {
             self.runner
                 .run(Role::Builder, req, step, &*self.store, reset),
         );
-        // A build may take until the deadline: watch for `stop` meanwhile.
-        // Dropping the build kills the builder's process group.
+        // A build may take until the deadline: watch for `stop` and a spent
+        // cost ceiling meanwhile. Dropping the build kills the builder's
+        // process group.
         let ran = tokio::select! {
             ran = building => ran,
-            halted = self.stopped(&run.id) => {
-                let state = halted?;
+            ended = self.watch(run) => {
+                let end = ended?;
                 self.charge_round(run).await?;
-                tracing::info!(task = %run.id, round, "stopped during the build; builder dropped");
-                self.abort_running(&run.id, |s| s.round == round, "stopped during the build")
+                let why = format!("build ended early: {}", end.reason());
+                tracing::info!(task = %run.id, round, why, "builder dropped");
+                self.abort_running(&run.id, |s| s.round == round, &why)
                     .await?;
-                return Ok(Next::Done(End::Halted(state)));
+                return Ok(Next::Done(end));
             }
         };
         self.charge_round(run).await?;
@@ -194,14 +196,27 @@ impl Supervisor {
         }
     }
 
-    /// Resolves with the task's state once something (`ohara task stop`)
-    /// moves it out of `Running`, checking every `stop_poll`.
-    async fn stopped(&self, id: &ohara_core::task::TaskId) -> Result<ohara_core::task::TaskState> {
+    /// Resolves, checking every `stop_poll`, once the build must end: the
+    /// task left `Running` (`ohara task stop`), or the cost spent plus what
+    /// this round's finished steps reported reaches the ceiling.
+    async fn watch(&self, run: &Run) -> Result<End> {
         loop {
             tokio::time::sleep(self.stop_poll).await;
-            let task = self.task(id).await?;
+            let task = self.task(&run.id).await?;
             if task.state != ohara_core::task::TaskState::Running {
-                return Ok(task.state);
+                return Ok(End::Halted(task.state));
+            }
+            let pending: u64 = self
+                .store
+                .list_steps(&run.id)
+                .await?
+                .iter()
+                .filter(|s| s.round == run.round)
+                .filter_map(|s| s.cost.map(|c| c.0))
+                .sum();
+            let spent = CostCents(task.cost_spent.0.saturating_add(pending));
+            if run.clock.expired(Utc::now(), spent) == Some(COST_CEILING) {
+                return Ok(End::TimedOut(COST_CEILING));
             }
         }
     }

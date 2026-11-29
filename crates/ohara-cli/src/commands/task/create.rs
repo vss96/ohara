@@ -29,6 +29,8 @@ pub struct CreateOpts {
     pub repo: PathBuf,
     /// `--push`: allow hand-back to push and open draft PRs.
     pub push: bool,
+    /// `--max-cost`, else the config's default: the task's cost ceiling.
+    pub max_cost: Option<CostCents>,
 }
 
 /// The branch a task works on: `ohara/<id, lowercase>`.
@@ -204,7 +206,7 @@ pub async fn create_until(
         branch: branch_for(&id),
         state: TaskState::Drafting,
         deadline: Deadline(deadline),
-        cost_ceiling: None::<CostCents>,
+        cost_ceiling: opts.max_cost,
         cost_spent: CostCents(0),
         contract_hash: None,
         heartbeat_at: None,
