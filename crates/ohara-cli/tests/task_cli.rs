@@ -231,6 +231,11 @@ fn clap_surface() {
     let resume = parse_task(&["resume", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).unwrap();
     assert!(matches!(resume.command, Some(TaskCmd::Resume { .. })));
     assert!(parse_task(&["stop"]).is_err(), "stop needs an id");
+    let review = parse_task(&["review", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--json", "v.json"]).unwrap();
+    assert!(matches!(
+        review.command,
+        Some(TaskCmd::Review { json: Some(_), .. })
+    ));
     assert!(!create.push, "pushing is opt-in");
     assert!(parse_task(&["x", "--for", "1h", "--push"]).unwrap().push);
     let none = parse_task(&["x"]).unwrap();

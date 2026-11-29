@@ -60,7 +60,7 @@ fn rank(c: CostIfWrong) -> u8 {
 
 /// Settled decisions, most consequential first: `cost_if_wrong` high to low,
 /// then by how many later decisions list the decision as a parent.
-pub(crate) fn trail(decisions: &[DecisionRecord]) -> Vec<&DecisionRecord> {
+pub fn trail(decisions: &[DecisionRecord]) -> Vec<&DecisionRecord> {
     let mut children: HashMap<DecisionId, usize> = HashMap::new();
     for d in decisions {
         for p in &d.parent_ids {

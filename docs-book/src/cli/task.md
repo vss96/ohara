@@ -143,3 +143,73 @@ can be resumed at once.
 `list` and `show` read the task log. A `running` task whose heartbeat is
 older than 60 seconds is shown as `interrupted`: its supervisor is gone,
 and `ohara task resume <ID>` picks it up.
+
+## Hand-back
+
+When a task ends (succeeded, timed out, aborted or stopped), the supervisor
+hands back. Everything it writes lands under `$OHARA_HOME/tasks/<ID>/`:
+
+- **Branches.** The committed checkpoints are cut into stacked increments,
+  each within the diff budget, as branches `ohara/<id>/1`, `ohara/<id>/2`, …
+  git cannot hold both `ohara/<id>` and `ohara/<id>/<n>`, so when the working
+  branch `ohara/<id>` sits exactly at the last checkpoint, the task worktree
+  is detached and the working branch is deleted; its commits live on in the
+  increment branches (`ohara task show` lists them). If `ohara/<id>` is
+  somewhere else, it is kept and the increments are named `ohara/<id>-<n>`
+  instead; `handback.txt` says why. Your work is never withheld. Re-running
+  hand-back is idempotent.
+- `branches.txt`: the increment branch names, one per line.
+- `handback.txt`: what hand-back did and the exact `git push` /
+  `gh pr create --draft` commands to publish each branch yourself.
+- `summary.md`: the hand-back summary, built from the task's records
+  (outcome and state, time and cost, script results, rubric criteria marked
+  "not scored in phase 1", the decision trail most consequential first,
+  rejected decisions with reasons, failovers, and what was not done on a
+  timeout).
+- `review.html`: a self-contained page (inline CSS and JS, no network
+  access, light and dark themes) showing the same records. Open it in a
+  browser; it is read-only.
+- `last-check.json`: the newest contract check, saved at every check; the
+  summary and page are built from it.
+
+Nothing leaves your machine unless the task was created with `--push`. Then
+hand-back pushes each increment branch to `origin` and opens a draft PR
+(stacked: the first against the repository's default branch, each later one
+against the previous increment), provided `origin` is on github.com and
+`git` and `gh` credentials work. If a push or `gh` call fails, the
+remaining commands are left in `handback.txt`.
+
+PR text is built by the harness, not by agents: the title is
+`ohara: <outcome first line> (part n/N)` and the body is the increment's
+rounds and diff size followed by `summary.md`. No agent commit message is
+used (no `--fill`). Decision questions and choices in the summary are
+agent-proposed (validated and size-capped by the supervisor); they are
+flattened to one line, markdown-escaped and truncated, and `@` mentions are
+defused.
+
+## Review
+
+```text
+ohara task review <ID>
+ohara task review <ID> --json verdicts.json
+```
+
+`review` records your verdict on each settled decision. Interactively it
+walks the decisions most consequential first (`cost_if_wrong` high to low,
+then by how many later decisions build on it) and asks `[u]pheld /
+[o]verturned / [s]kip`, then an optional note. An empty or unrecognised
+answer skips.
+
+With `--json` the verdicts are applied without prompting. The file is a list:
+
+```json
+[
+  {"decision_id": "01J...", "verdict": "upheld"},
+  {"decision_id": "01J...", "verdict": "overturned", "note": "wrong store"}
+]
+```
+
+`verdict` is `upheld` or `overturned`; `note` is optional. The whole file is
+validated first and nothing is written if an id is not a settled decision of
+the task, an id repeats, a verdict is unknown or there is an unknown field.
+Verdicts show in `review.html` and `summary.md` the next time hand-back runs.

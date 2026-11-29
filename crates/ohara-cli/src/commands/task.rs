@@ -2,8 +2,8 @@
 //!
 //! `ohara task "<outcome>" --for 2h` drafts a contract in the task's own
 //! worktree and asks for approval; once approved, the supervisor runs the
-//! task in the foreground. `stop`, `resume`, `list` and `show` manage tasks
-//! afterwards. `review` lands in a later task.
+//! task in the foreground. `stop`, `resume`, `list`, `show` and `review` manage
+//! tasks afterwards.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -92,6 +92,15 @@ pub enum TaskCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Rule on a finished task's settled decisions (upheld / overturned).
+    Review {
+        /// Task id.
+        id: String,
+        /// Apply verdicts from a JSON file instead of prompting: a list of
+        /// `{"decision_id": ..., "verdict": "upheld"|"overturned", "note": ...}`.
+        #[arg(long, value_name = "FILE")]
+        json: Option<PathBuf>,
+    },
     /// Show one task.
     Show {
         /// Task id.
@@ -156,6 +165,15 @@ fn stdin_ask(question: &str) -> Result<String> {
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     Ok(line.trim().to_lowercase())
+}
+
+/// Like [`stdin_ask`] but keeps the answer as typed (verdict notes).
+fn stdin_line(question: &str) -> Result<String> {
+    print!("{question} ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_string())
 }
 
 /// The create flow: draft, show the contract, then (unless `--detach`) ask
@@ -282,6 +300,22 @@ pub async fn run(args: Args) -> Result<()> {
                 return Ok(());
             }
             print!("{}", view::render_list(&tasks, now));
+            Ok(())
+        }
+        Some(TaskCmd::Review { id, json }) => {
+            let id: TaskId = id.parse()?;
+            let n = match json {
+                Some(file) => {
+                    let text = std::fs::read_to_string(&file)
+                        .with_context(|| format!("reading {}", file.display()))?;
+                    review::apply_json(&*store, &id, &text).await?
+                }
+                None => {
+                    let mut out = std::io::stdout();
+                    review::review_interactive(&*store, &id, &mut out, &mut stdin_line).await?
+                }
+            };
+            println!("{n} verdict(s) recorded");
             Ok(())
         }
         Some(TaskCmd::Show { id, json }) => {
