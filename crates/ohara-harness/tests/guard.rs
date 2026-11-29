@@ -495,3 +495,44 @@ fn manifests_match_in_any_case_and_cover_jvm_go_and_yarn() {
         );
     }
 }
+
+// ------------------------------------------- manifest opt-out (group D)
+
+#[test]
+fn the_manifest_opt_out_unblocks_only_the_listed_manifests() {
+    let mut c = contract_running(r#"["cargo", "test"]"#);
+    c.allow_manifest_edits = vec!["Cargo.toml".into(), "Cargo.lock".into()];
+    let setup = [
+        ("Cargo.toml", "a\n"),
+        ("Cargo.lock", "a\n"),
+        ("crates/x/Cargo.toml", "a\n"),
+        ("package.json", "a\n"),
+    ];
+    let v = run(&c, &setup, |d| {
+        write(d, "Cargo.toml", "b\n");
+        write(d, "Cargo.lock", "b\n");
+        write(d, "crates/x/Cargo.toml", "b\n");
+        write(d, "package.json", "b\n");
+    });
+    assert_eq!(
+        v,
+        vec![
+            Violation::ProtectedPathChanged("crates/x/Cargo.toml".into()),
+            Violation::ProtectedPathChanged("package.json".into()),
+        ]
+    );
+}
+
+#[test]
+fn the_manifest_opt_out_never_unprotects_a_listed_protected_path() {
+    let mut c = contract_running(r#"["cargo", "test"]"#);
+    c.protected_paths = vec!["Cargo.toml".into()];
+    c.allow_manifest_edits = vec!["Cargo.toml".into()];
+    let v = run(&c, &[("Cargo.toml", "a\n")], |d| {
+        write(d, "Cargo.toml", "b\n")
+    });
+    assert_eq!(
+        v,
+        vec![Violation::ProtectedPathChanged("Cargo.toml".into())]
+    );
+}

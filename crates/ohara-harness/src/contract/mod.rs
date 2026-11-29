@@ -88,6 +88,14 @@ pub struct Contract {
     /// Paths agents may never change. The contract itself is implicitly protected.
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    /// Build manifests and lockfiles the builder may change after all
+    /// (globs, like `protected_paths`: `Cargo.toml` is the root manifest
+    /// only, `**/Cargo.toml` every one). Set only by the user at approval
+    /// (`ohara task approve --edit`): it is cleared from every draft, and it
+    /// is frozen with the rest of the contract. Never serialised when empty,
+    /// so contracts without it keep their hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_manifest_edits: Vec<String>,
     /// Deadline and cost limits.
     pub budget: Budget,
     /// Scripts that must pass.
@@ -162,6 +170,31 @@ criterion = "documented"
 pass_mark = 7
 scale_max = 10
 "#;
+
+    #[test]
+    fn manifest_opt_out_is_omitted_when_empty_and_kept_when_set() {
+        let c = Contract::parse(SAMPLE).unwrap();
+        assert!(
+            !c.to_toml().contains("allow_manifest_edits"),
+            "hash unchanged"
+        );
+        let with = SAMPLE.replace(
+            "protected_paths = [\"Cargo.lock\"]",
+            "protected_paths = [\"Cargo.lock\"]\nallow_manifest_edits = [\"Cargo.toml\"]",
+        );
+        let c2 = Contract::parse(&with).unwrap();
+        assert_eq!(c2.allow_manifest_edits, ["Cargo.toml"]);
+        assert_eq!(Contract::parse(&c2.to_toml()).unwrap(), c2);
+        assert_ne!(c2.hash(), c.hash());
+        let bad = SAMPLE.replace(
+            "protected_paths = [\"Cargo.lock\"]",
+            "protected_paths = [\"Cargo.lock\"]\nallow_manifest_edits = [\"**\"]",
+        );
+        assert!(
+            Contract::parse(&bad).is_err(),
+            "an opt-out of everything is refused"
+        );
+    }
 
     #[test]
     fn contract_hash_is_stable_across_reparse() {

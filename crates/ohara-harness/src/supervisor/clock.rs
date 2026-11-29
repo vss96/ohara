@@ -154,6 +154,7 @@ mod tests {
         Contract {
             outcome: "o".into(),
             protected_paths: vec![],
+            allow_manifest_edits: vec![],
             budget: crate::contract::Budget {
                 deadline: Deadline(Utc::now()),
                 cost_ceiling_cents: ceiling,

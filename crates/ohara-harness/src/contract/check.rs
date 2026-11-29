@@ -242,6 +242,7 @@ mod tests {
         Contract {
             outcome: "x".into(),
             protected_paths: vec![],
+            allow_manifest_edits: vec![],
             budget: Budget {
                 deadline: far(),
                 cost_ceiling_cents: None,

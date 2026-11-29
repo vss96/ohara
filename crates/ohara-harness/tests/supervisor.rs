@@ -438,6 +438,7 @@ async fn setup(script: Script, deadline: DateTime<Utc>, ceiling: Option<u64>) ->
     let contract = Contract {
         outcome: "make add add".into(),
         protected_paths: vec!["protected.txt".into()],
+        allow_manifest_edits: vec![],
         budget: Budget {
             deadline: Deadline(deadline),
             cost_ceiling_cents: None,
@@ -1033,6 +1034,7 @@ async fn tampered_contract_ref_aborts() {
     let other = Contract {
         outcome: "something easier".into(),
         protected_paths: vec![],
+        allow_manifest_edits: vec![],
         budget: Budget {
             deadline: fx.task.deadline,
             cost_ceiling_cents: None,
