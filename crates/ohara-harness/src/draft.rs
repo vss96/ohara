@@ -644,6 +644,30 @@ scale_max = 10
     }
 
     #[tokio::test]
+    async fn new_file_in_preexisting_ignored_dir_is_removed_by_draft() {
+        let cwd = repo(&[("Cargo.toml", ""), (".gitignore", "private/\n")]);
+        std::fs::create_dir_all(cwd.path().join("private")).unwrap();
+        std::fs::write(cwd.path().join("private/old.txt"), "keep").unwrap();
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            std::fs::write(req.cwd.join("private/new.txt"), "x").unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert!(!cwd.path().join("private/new.txt").exists());
+        assert!(cwd.path().join("private/old.txt").exists());
+        let updated = store.updated.lock().unwrap();
+        assert!(updated[0].detail.as_deref().unwrap().contains("modified"));
+    }
+
+    #[tokio::test]
     async fn drafting_exclude_trick_file_is_removed() {
         let cwd = repo(&[("Cargo.toml", "")]);
         let task_dir = tempfile::tempdir().unwrap();

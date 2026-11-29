@@ -883,6 +883,49 @@ fn hanging_builder(entered: Arc<tokio::sync::Notify>) -> RoleRunner {
     .unwrap()
 }
 
+#[tokio::test]
+async fn malformed_workflow_is_an_error_and_leaves_the_task_stopped() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    let file = ohara_core::paths::ohara_home()
+        .unwrap()
+        .join("workflows")
+        .join("feature.toml");
+    std::fs::write(&file, "this is [not valid toml").unwrap();
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    let err = supervise(store, runner(), &t.id, &mut out)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("workflow"), "{err:#}");
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped, "not stuck as Running");
+    assert_eq!(stored.heartbeat_at, None, "resumable once fixed");
+    assert!(
+        stored.detail.as_deref().unwrap_or("").contains("workflow"),
+        "{:?}",
+        stored.detail
+    );
+}
+
+#[tokio::test]
+async fn missing_workflow_falls_back_to_global_roles() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    stop(&env.store, &t.id, Utc::now()).await.unwrap();
+    let ghost = TaskRecord {
+        workflow: "ghost".into(),
+        ..env.store.get_task(&t.id).await.unwrap().unwrap()
+    };
+    env.store.update_task(&ghost).await.unwrap();
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    let done = supervise(store, runner(), &t.id, &mut out).await.unwrap();
+    assert_eq!(done.state, TaskState::Stopped);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ctrl_c_stops_the_foreground_supervisor() {
     let _g = env_lock().lock().await;

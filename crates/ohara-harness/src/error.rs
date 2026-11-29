@@ -11,6 +11,9 @@ pub enum Error {
     /// Invalid or unresolvable configuration.
     #[error("config: {0}")]
     Config(String),
+    /// A named resource (such as a workflow file) does not exist.
+    #[error("not found: {0}")]
+    NotFound(String),
     /// An agent runtime failed to launch or run.
     #[error("runtime: {0}")]
     Runtime(String),

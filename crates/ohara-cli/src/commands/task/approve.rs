@@ -212,14 +212,11 @@ pub async fn approve(
     let frozen =
         blocking(move || freeze_or_recover(&Git::new(&worktree), &task_id, &contract)).await?;
     if frozen.budget.deadline.0 <= now {
-        bail!(
-            "task {id}: the deadline frozen by an earlier attempt ({}) has already passed; \
-             delete {} (git -C {} update-ref -d {}) and approve again",
+        bail!(expired_freeze_message(
+            id,
             frozen.budget.deadline.0,
-            ref_name(id),
-            worktree_path(id)?.display(),
-            ref_name(id),
-        );
+            &worktree_path(id)?
+        ));
     }
 
     let cost_ceiling = tighter_ceiling(
@@ -249,4 +246,47 @@ pub async fn approve(
         bail!("task {id} was stopped during approval (it is {state})");
     }
     Ok(running)
+}
+
+/// Single-quote `text` for a POSIX shell, so a pasted command survives spaces
+/// and quotes in it.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The error for a frozen contract whose deadline has already passed, with a
+/// copy-pasteable command to delete the stale freeze.
+fn expired_freeze_message(id: &TaskId, deadline: DateTime<Utc>, worktree: &Path) -> String {
+    let worktree = shell_quote(&worktree.to_string_lossy());
+    format!(
+        "task {id}: the deadline frozen by an earlier attempt ({deadline}) has already passed; \
+         delete {} (git -C {worktree} update-ref -d {}) and approve again",
+        ref_name(id),
+        ref_name(id),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_survives_spaces_and_single_quotes() {
+        assert_eq!(shell_quote("/tmp/ohara state"), "'/tmp/ohara state'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn recovery_command_quotes_the_worktree_path() {
+        let id = TaskId::new();
+        let msg = expired_freeze_message(
+            &id,
+            Utc::now(),
+            Path::new("/tmp/ohara state/o'brien/worktree"),
+        );
+        assert!(
+            msg.contains(r"git -C '/tmp/ohara state/o'\''brien/worktree' update-ref -d"),
+            "{msg}"
+        );
+    }
 }

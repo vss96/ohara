@@ -65,6 +65,13 @@ impl Git {
     /// Run `git <args>` feeding `stdin`, returning stdout. Hooks and
     /// fsmonitor are always disabled ([`SAFE_CONFIG`]).
     pub fn run_with_stdin(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        let out = self.run_raw(args, stdin)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// [`Git::run_with_stdin`] returning stdout bytes untouched, for paths
+    /// that need not be valid UTF-8.
+    pub(crate) fn run_raw(&self, args: &[&str], stdin: Option<&str>) -> Result<Vec<u8>> {
         let mut cmd = Command::new("git");
         for var in REDIRECT_ENV {
             cmd.env_remove(var);
@@ -92,7 +99,7 @@ impl Git {
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     }
 
     /// Run `git <args>` with the harness commit identity configured.
@@ -288,21 +295,25 @@ impl Git {
         ])
     }
 
-    /// Ignored untracked paths, with wholly ignored directories collapsed to
-    /// `dir/` (`git ls-files -o -i --exclude-standard --directory`).
-    pub fn ignored_paths(&self) -> Result<BTreeSet<String>> {
-        let out = self.run(&[
-            "ls-files",
-            "-o",
-            "-i",
-            "--exclude-standard",
-            "--directory",
-            "-z",
-        ])?;
+    /// Ignored untracked paths as raw bytes (names need not be UTF-8), with
+    /// wholly ignored directories collapsed to `dir/`
+    /// (`git ls-files -o -i --exclude-standard --directory`).
+    pub fn ignored_paths(&self) -> Result<BTreeSet<Vec<u8>>> {
+        let out = self.run_raw(
+            &[
+                "ls-files",
+                "-o",
+                "-i",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+            None,
+        )?;
         Ok(out
-            .split('\0')
+            .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
-            .map(str::to_string)
+            .map(<[u8]>::to_vec)
             .collect())
     }
 
