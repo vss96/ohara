@@ -134,12 +134,24 @@ impl Supervisor {
         // previous attempt's metadata or ignored files.
         let reset = move || unwind(&git, base.as_ref(), head.as_deref(), &checkpoint);
         let limit = run.clock.build_limit(Utc::now());
-        let ran = tokio::time::timeout(
+        let building = tokio::time::timeout(
             limit,
             self.runner
                 .run(Role::Builder, req, step, &*self.store, reset),
-        )
-        .await;
+        );
+        // A build may take until the deadline: watch for `stop` meanwhile.
+        // Dropping the build kills the builder's process group.
+        let ran = tokio::select! {
+            ran = building => ran,
+            halted = self.stopped(&run.id) => {
+                let state = halted?;
+                self.charge_round(run).await?;
+                tracing::info!(task = %run.id, round, "stopped during the build; builder dropped");
+                self.abort_running(&run.id, |s| s.round == round, "stopped during the build")
+                    .await?;
+                return Ok(Next::Done(End::Halted(state)));
+            }
+        };
         self.charge_round(run).await?;
         let Ok(ran) = ran else {
             tracing::warn!(task = %run.id, round, "builder outlived the deadline; dropped");
@@ -167,6 +179,18 @@ impl Supervisor {
                 }
                 run.next_round();
                 Ok(Next::To(Phase::Build))
+            }
+        }
+    }
+
+    /// Resolves with the task's state once something (`ohara task stop`)
+    /// moves it out of `Running`, checking every `stop_poll`.
+    async fn stopped(&self, id: &ohara_core::task::TaskId) -> Result<ohara_core::task::TaskState> {
+        loop {
+            tokio::time::sleep(self.stop_poll).await;
+            let task = self.task(id).await?;
+            if task.state != ohara_core::task::TaskState::Running {
+                return Ok(task.state);
             }
         }
     }

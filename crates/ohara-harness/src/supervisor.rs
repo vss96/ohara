@@ -40,6 +40,8 @@ use isolation::Baseline;
 
 /// How often a running supervisor writes the task heartbeat.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+/// How often a running build checks for `ohara task stop`.
+const STOP_POLL: Duration = Duration::from_secs(5);
 
 /// Phases of the phase-1 supervisor (the spec §13 subset; later phases
 /// extend this additively).
@@ -131,6 +133,7 @@ pub struct Supervisor {
     runner: RoleRunner,
     git: Git,
     heartbeat_every: Duration,
+    stop_poll: Duration,
     outward: Arc<dyn Outward>,
     diff_budget: u32,
 }
@@ -188,6 +191,7 @@ impl Supervisor {
             runner,
             git,
             heartbeat_every: HEARTBEAT_EVERY,
+            stop_poll: STOP_POLL,
             outward: Arc::new(SystemOutward),
             diff_budget: 0,
         }
@@ -208,8 +212,8 @@ impl Supervisor {
 
     /// How often a running build checks whether the task was stopped
     /// (default 5 s).
-    pub fn with_stop_poll(self, every: Duration) -> Self {
-        let _ = every;
+    pub fn with_stop_poll(mut self, every: Duration) -> Self {
+        self.stop_poll = every;
         self
     }
 
