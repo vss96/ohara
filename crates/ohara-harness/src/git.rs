@@ -23,7 +23,7 @@ const IDENTITY: [&str; 4] = [
 /// Applied to every harness git call: repository hooks and fsmonitor are
 /// agent-writable (an unsandboxed builder can plant them), so they must
 /// never run inside the harness's own staging, reset or status calls.
-const SAFE_CONFIG: [&str; 4] = [
+pub(crate) const SAFE_CONFIG: [&str; 4] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -202,6 +202,56 @@ impl Git {
             .filter(|n| !n.is_empty())
             .map(str::to_string)
             .collect())
+    }
+
+    /// Added plus deleted lines between two commits (`git diff --numstat`;
+    /// binary files count as 0).
+    pub fn diff_numstat(&self, from: &str, to: &str) -> Result<u32> {
+        let out = self.run(&["diff", "--numstat", "--no-renames", from, to])?;
+        let mut total = 0u32;
+        for line in out.lines() {
+            let mut cols = line.split('\t');
+            for col in [cols.next(), cols.next()] {
+                total = total.saturating_add(col.and_then(|c| c.parse().ok()).unwrap_or(0));
+            }
+        }
+        Ok(total)
+    }
+
+    /// The object id `rev` names, or `None` when it does not resolve.
+    pub fn resolve(&self, rev: &str) -> Option<String> {
+        let spec = format!("{rev}^{{commit}}");
+        let out = self
+            .run(&["rev-parse", "--verify", "--quiet", &spec])
+            .ok()?;
+        Some(out.trim().to_string())
+    }
+
+    /// `git branch -f <branch> <sha>`: create or move a branch that is not
+    /// checked out anywhere.
+    pub fn branch_force(&self, branch: &str, sha: &str) -> Result<()> {
+        self.ensure_own_toplevel()?;
+        self.run(&["branch", "-f", branch, sha]).map(|_| ())
+    }
+
+    /// Detach `HEAD` at its current commit, freeing the branch it was on.
+    pub fn detach_head(&self) -> Result<()> {
+        self.ensure_own_toplevel()?;
+        self.run(&["checkout", "--detach", "--quiet"]).map(|_| ())
+    }
+
+    /// URL of remote `name`, if configured.
+    pub fn remote_url(&self, name: &str) -> Option<String> {
+        let out = self.run(&["remote", "get-url", name]).ok()?;
+        Some(out.trim().to_string())
+    }
+
+    /// The remote's default branch (`origin/HEAD`), if known.
+    pub fn default_branch(&self) -> Option<String> {
+        let out = self
+            .run(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .ok()?;
+        out.trim().strip_prefix("origin/").map(str::to_string)
     }
 
     /// Stage everything (`git add -A`) and return the index's tree id,
