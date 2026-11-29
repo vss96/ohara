@@ -276,15 +276,24 @@ impl Supervisor {
             tracing::info!(task = %run.id, round, ?removed, "removed new ignored files before the check");
         }
         let logs = run.task_dir.join("checks").join(format!("round-{round}"));
-        tokio::fs::create_dir_all(&logs).await?;
-        let report = check(
-            &run.contract,
-            &run.hash,
-            self.git.cwd(),
-            run.clock.deadline,
-            &logs,
-        )
-        .await?;
+        let checked = match tokio::fs::create_dir_all(&logs).await {
+            Ok(()) => {
+                check(
+                    &run.contract,
+                    &run.hash,
+                    self.git.cwd(),
+                    run.clock.deadline,
+                    &logs,
+                )
+                .await
+            }
+            Err(e) => Err(e.into()),
+        };
+        let report = match checked {
+            Ok(report) => report,
+            // The checkpoint stands; without a check the task cannot go on.
+            Err(e) => return Ok(Next::Done(End::Aborted(format!("check failed: {e}")))),
+        };
         let task = self.task(&run.id).await?;
         let runtime = run
             .builder

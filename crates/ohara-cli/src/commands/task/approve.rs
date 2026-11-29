@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use ohara_core::task::{
-    ContractHash, Deadline, StateChange, TaskId, TaskRecord, TaskState, TaskStore,
+    ContractHash, CostCents, Deadline, StateChange, TaskId, TaskRecord, TaskState, TaskStore,
 };
 use ohara_harness::contract::freeze::{freeze, load_frozen};
 use ohara_harness::contract::Contract;
@@ -202,7 +202,13 @@ pub async fn approve(
 
     // Record the approval while still awaiting it, then move to Running by
     // compare-and-set so a concurrent `stop` is never overwritten.
+    let from_contract = frozen.budget.cost_ceiling_cents.map(CostCents);
+    let cost_ceiling = match (task.cost_ceiling, from_contract) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let approved = TaskRecord {
+        cost_ceiling,
         deadline: frozen.budget.deadline,
         contract_hash: Some(frozen.hash()),
         detail: note,

@@ -136,10 +136,11 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 fn reset_to(git: &Git, sha: &str) -> Result<()> {
     let hidden = git.hidden_files()?;
     // `update-index` honours only the last mark flag, so one call per flag.
-    for flag in ["--no-skip-worktree", "--no-assume-unchanged"] {
-        if hidden.is_empty() {
-            break;
-        }
+    let flags: &[&str] = match hidden.is_empty() {
+        true => &[],
+        false => &["--no-skip-worktree", "--no-assume-unchanged"],
+    };
+    for flag in flags {
         let mut args = vec!["update-index", flag, "--"];
         args.extend(hidden.iter().map(String::as_str));
         git.run(&args)?;
@@ -193,7 +194,19 @@ impl Supervisor {
             .contract_hash
             .ok_or_else(|| Error::Contract(format!("task {id} has no frozen contract")))?;
         let (git, tid) = (self.git.clone(), *id);
-        let (contract, _) = blocking(move || load_frozen(&git, &tid, &hash)).await?;
+        let contract = match blocking(move || load_frozen(&git, &tid, &hash)).await {
+            Ok((c, _)) => c,
+            Err(e @ Error::Contract(_)) => {
+                // A missing or altered frozen contract: never run agents.
+                tracing::warn!(task = %id, error = %e, "frozen contract unusable; aborting");
+                let state = self
+                    .finish(id, TaskState::Aborted, Some(e.to_string()))
+                    .await?;
+                self.store.clear_heartbeat(id).await?;
+                return Ok(state);
+            }
+            Err(e) => return Err(e),
+        };
         let task_dir = self
             .git
             .cwd()
