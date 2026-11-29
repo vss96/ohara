@@ -18,7 +18,7 @@ const KEEP: [&str; 3] = ["target", "node_modules", ".venv"];
 pub(crate) struct Baseline {
     /// Each metadata file and its content (`None` when missing).
     meta: Vec<(PathBuf, Option<Vec<u8>>)>,
-    /// Ignored paths that already existed.
+    /// Ignored paths that already existed: files, plus directories as `dir/`.
     ignored: BTreeSet<String>,
 }
 
@@ -72,6 +72,51 @@ fn kept(path: &str) -> bool {
         .any(|c| matches!(c, Component::Normal(n) if KEEP.iter().any(|k| n == *k)))
 }
 
+/// Every ignored path as an individual entry: files and symlinks by path,
+/// directories as `dir/`. Git collapses a wholly ignored directory to one
+/// entry, which would hide a file added to it later, so those are walked
+/// here. Cache directories on the keep list stay one whole entry and are not
+/// walked; symlinks are never followed.
+fn ignored_entries(git: &Git) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    for entry in git.ignored_paths()? {
+        let Some(dir) = entry.strip_suffix('/') else {
+            out.insert(entry);
+            continue;
+        };
+        let walkable = !kept(&entry);
+        let dir = dir.to_string();
+        out.insert(entry);
+        if walkable {
+            walk(git.cwd(), Path::new(&dir), &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Add everything under `rel` (relative to `root`) to `out`.
+fn walk(root: &Path, rel: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+    let read = match std::fs::read_dir(root.join(rel)) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for item in read {
+        let item = item?;
+        let child = rel.join(item.file_name());
+        let name = child.to_string_lossy().into_owned();
+        if !item.file_type()?.is_dir() {
+            out.insert(name);
+            continue;
+        }
+        out.insert(format!("{name}/"));
+        if !kept(&name) {
+            walk(root, &child, out)?;
+        }
+    }
+    Ok(())
+}
+
 impl Baseline {
     /// Snapshot metadata contents and existing ignored paths.
     pub(crate) fn take(git: &Git) -> Result<Self> {
@@ -82,7 +127,7 @@ impl Baseline {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             meta,
-            ignored: git.ignored_paths()?,
+            ignored: ignored_entries(git)?,
         })
     }
 
@@ -144,10 +189,20 @@ impl Baseline {
     }
 
     /// Remove ignored paths created since the snapshot, except caches on the
-    /// keep list. Returns what was removed.
+    /// keep list. A directory is removed only when it is new and empty
+    /// afterwards; one that existed before is never removed. Returns what was
+    /// removed.
     pub(crate) fn remove_new_ignored(&self, git: &Git) -> Result<Vec<String>> {
         let mut removed = Vec::new();
-        for rel in git.ignored_paths()?.difference(&self.ignored) {
+        let now = ignored_entries(git)?;
+        // Children sort after their parent, so reverse order empties a new
+        // directory before it is considered.
+        for rel in now
+            .difference(&self.ignored)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
             if kept(rel) {
                 continue;
             }
@@ -164,11 +219,15 @@ impl Baseline {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            match meta.is_dir() {
-                true => std::fs::remove_dir_all(&path)?,
-                false => std::fs::remove_file(&path)?,
+            if !meta.is_dir() {
+                std::fs::remove_file(&path)?;
+                removed.push(rel.clone());
+                continue;
             }
-            removed.push(rel.clone());
+            // A directory that is still non-empty holds something kept.
+            if std::fs::remove_dir(&path).is_ok() {
+                removed.push(rel.clone());
+            }
         }
         Ok(removed)
     }
