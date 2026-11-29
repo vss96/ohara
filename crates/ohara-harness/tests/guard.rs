@@ -467,3 +467,31 @@ fn a_script_name_with_glob_characters_is_protected_literally() {
         vec![Violation::ProtectedPathChanged("check[ab].py".into())]
     );
 }
+
+// ------------------------- manifests: case and JVM/Go/yarn (group D)
+
+#[test]
+fn manifests_match_in_any_case_and_cover_jvm_go_and_yarn() {
+    let c = contract_running(r#"["make", "test"]"#);
+    for path in [
+        "makefile",
+        "Justfile",
+        "sub/PACKAGE.JSON",
+        "build.gradle",
+        "app/build.gradle.kts",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "pom.xml",
+        "svc/go.mod",
+        "go.sum",
+        ".yarnrc.yml",
+        ".pytest.ini",
+    ] {
+        let v = run(&c, &[("src/a.txt", "x\n")], |d| write(d, path, "x\n"));
+        assert_eq!(
+            v,
+            vec![Violation::ProtectedPathChanged(path.into())],
+            "{path}"
+        );
+    }
+}
