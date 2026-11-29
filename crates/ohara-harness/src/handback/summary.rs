@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use ohara_core::task::decision::{CostIfWrong, DecisionId, DecisionRecord, DecisionState};
-use ohara_core::task::{StepRecord, StepState, TaskRecord, TaskState};
+use ohara_core::task::{StepRecord, TaskRecord, TaskState};
 
 use super::Delivery;
 use crate::contract::check::SavedCheck;
@@ -164,7 +164,7 @@ fn run_started(steps: &[StepRecord]) -> Option<chrono::DateTime<chrono::Utc>> {
         .min()
 }
 
-fn header(task: &TaskRecord, steps: &[StepRecord], out: &mut String) {
+fn header(task: &TaskRecord, steps: &[StepRecord], costless: &Costless, out: &mut String) {
     let _ = writeln!(out, "## Outcome\n\n{}\n", inline(&task.outcome.0, 400));
     let _ = writeln!(out, "- State: {}", task.state.as_str());
     let time = match (run_started(steps), task.finished_at) {
@@ -189,11 +189,12 @@ fn header(task: &TaskRecord, steps: &[StepRecord], out: &mut String) {
         None => "no ceiling".to_string(),
     };
     let _ = writeln!(out, "- Cost: {} cents used, {ceiling}", task.cost_spent.0);
+    // Keyed on the runtime's kind: a claude step killed before it reported
+    // is not "unknown cost" the way every codex run is.
     let mut unknown: Vec<&str> = steps
         .iter()
-        .filter(|s| s.cost.is_none() && s.state != StepState::Running)
+        .filter(|s| costless.contains(&s.runtime))
         .map(|s| s.runtime.0.as_str())
-        .filter(|r| !r.is_empty())
         .collect();
     unknown.sort_unstable();
     unknown.dedup();
@@ -377,9 +378,8 @@ pub fn summary(
     deliveries: &[Delivery],
     costless: &Costless,
 ) -> String {
-    let _ = costless;
     let mut out = String::new();
-    header(task, steps, &mut out);
+    header(task, steps, costless, &mut out);
     scripts(check, &mut out);
     rubric(rubrics, &mut out);
     decisions_section(decisions, &mut out);

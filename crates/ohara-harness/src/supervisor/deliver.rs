@@ -78,7 +78,7 @@ impl Supervisor {
             check.as_ref(),
             rubrics,
             &[],
-            &Default::default(),
+            self.runner.costless(),
         );
         let (note, deliveries) = match self.cut_and_publish(run, &task, &steps, &draft).await {
             Ok(done) => done,
@@ -99,6 +99,7 @@ impl Supervisor {
             check.as_ref(),
             rubrics,
             &deliveries,
+            self.runner.costless(),
         ) {
             tracing::warn!(task = %run.id, error = %e, "could not write the hand-back reports");
         }

@@ -8,7 +8,7 @@ use ohara_core::task::decision::DecisionRecord;
 use ohara_core::task::{StepRecord, StepState, TaskRecord};
 
 use super::review_html::write_review_html;
-use super::summary::summary;
+use super::summary::{summary, Costless};
 use super::Delivery;
 use crate::contract::check::SavedCheck;
 use crate::contract::Rubric;
@@ -78,7 +78,9 @@ fn load_deliveries(dir: &Path) -> Vec<Delivery> {
     }
 }
 
-/// Write `summary.md` and `review.html` into `dir`.
+/// Write `summary.md` and `review.html` into `dir`. `costless` names the
+/// runtimes that report no cost (see [`Costless`]).
+#[allow(clippy::too_many_arguments)]
 pub fn write_reports(
     dir: &Path,
     task: &TaskRecord,
@@ -87,16 +89,9 @@ pub fn write_reports(
     check: Option<&SavedCheck>,
     rubrics: &[Rubric],
     deliveries: &[Delivery],
+    costless: &Costless,
 ) -> Result<()> {
-    let md = summary(
-        task,
-        steps,
-        decisions,
-        check,
-        rubrics,
-        deliveries,
-        &Default::default(),
-    );
+    let md = summary(task, steps, decisions, check, rubrics, deliveries, costless);
     std::fs::write(dir.join(SUMMARY), md)?;
     write_review_html(&dir.join(REVIEW_HTML), task, steps, decisions, check)
 }
@@ -110,6 +105,7 @@ pub fn regenerate_reports(
     steps: &[StepRecord],
     decisions: &[DecisionRecord],
     rubrics: &[Rubric],
+    costless: &Costless,
 ) -> Result<()> {
     let checkpoint = final_checkpoint(task, steps);
     let check = SavedCheck::load(&dir.join(LAST_CHECK), &checkpoint);
@@ -122,5 +118,6 @@ pub fn regenerate_reports(
         check.as_ref(),
         rubrics,
         &deliveries,
+        costless,
     )
 }

@@ -29,6 +29,19 @@ pub enum RuntimeKind {
     Fake,
 }
 
+impl RuntimeKind {
+    /// Whether this kind's adapter reports what a run cost. Only `claude`
+    /// does; for the others the cost of every run is unknown.
+    pub fn reports_cost(self) -> bool {
+        match self {
+            Self::ClaudeCode => true,
+            Self::Codex | Self::Agy | Self::Generic => false,
+            #[cfg(any(test, feature = "test-util"))]
+            Self::Fake => true,
+        }
+    }
+}
+
 /// How a generic runtime receives its prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +128,15 @@ fn default_runtime_name() -> RuntimeName {
 }
 
 impl HarnessConfig {
+    /// The configured runtimes whose kind reports no cost.
+    pub fn costless_runtimes(&self) -> crate::handback::summary::Costless {
+        self.runtimes
+            .iter()
+            .filter(|(_, spec)| !spec.kind.reports_cost())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// Built-in config: one `claude` runtime serving every role.
     pub fn builtin_default() -> Self {
         let claude = default_runtime_name();
