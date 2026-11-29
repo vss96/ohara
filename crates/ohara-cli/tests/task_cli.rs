@@ -1485,6 +1485,7 @@ fn stop_message_says_whether_a_supervisor_will_hand_back() {
     let live = TaskRecord {
         state: TaskState::Running,
         heartbeat_at: Some(now),
+        contract_hash: Some("ab".repeat(32).parse().unwrap()),
         ..base.clone()
     };
     assert!(stop_message(&live, now).contains("hands back"));

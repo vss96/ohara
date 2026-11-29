@@ -180,12 +180,25 @@ pub async fn stop(store: &dyn TaskStore, id: &TaskId, now: DateTime<Utc>) -> Res
 /// What `ohara task stop` reports for `before`, the task as it was just
 /// before it was stopped.
 pub fn stop_message(before: &TaskRecord, now: DateTime<Utc>) -> String {
-    let _ = (before, now);
-    String::new()
+    let id = before.id;
+    if before.contract_hash.is_none() {
+        return format!(
+            "task {id} stopped; it was never approved, so there is nothing to hand back"
+        );
+    }
+    if before.state == TaskState::Running && heartbeat_is_fresh(before, now) {
+        return format!(
+            "task {id} stopped; its supervisor hands back at the last checkpoint once the current step ends (seconds while an agent works)"
+        );
+    }
+    format!(
+        "task {id} stopped; no supervisor is running it, so nothing was handed back yet: run `ohara task resume {id}` to hand back its last checkpoint"
+    )
 }
 
-/// Make `id` resumable: a running or stopped task whose deadline is still
-/// ahead and whose heartbeat is stale or cleared. A task whose supervisor is
+/// Make `id` resumable: an approved running or stopped task whose heartbeat
+/// is stale or cleared. A task past its deadline resumes too: its supervisor
+/// unwinds the interrupted round and goes straight to hand-back. A task whose supervisor is
 /// still heartbeating is refused, whatever its state.
 pub async fn prepare_resume(
     store: &dyn TaskStore,
@@ -212,12 +225,6 @@ pub async fn prepare_resume(
             "task {id} is {}; only interrupted or stopped tasks resume",
             other.as_str()
         ),
-    }
-    if task.deadline.0 <= now {
-        bail!(
-            "task {id}: its deadline {} has passed",
-            task.deadline.0.to_rfc3339()
-        );
     }
     let change = StateChange {
         to: TaskState::Running,
