@@ -52,7 +52,29 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 /// Parse `--max-cost`: plain digits are cents (`500`), a leading `$` means
 /// dollars with up to two decimals (`$5`, `$5.25`). Zero is refused.
 pub fn parse_cost(s: &str) -> Result<ohara_core::task::CostCents> {
-    bail!("unimplemented: {s}")
+    let bad = || anyhow::anyhow!("invalid cost {s:?}: expected cents (500) or dollars ($5, $5.25)");
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let cents: u64 = match s.strip_prefix('$') {
+        None if digits(s) => s.parse().map_err(|_| bad())?,
+        None => return Err(bad()),
+        Some(dollars) => {
+            let (whole, frac) = dollars.split_once('.').unwrap_or((dollars, ""));
+            let frac_ok = frac.is_empty() || (frac.len() <= 2 && digits(frac));
+            if !digits(whole) || !frac_ok || dollars.ends_with('.') {
+                return Err(bad());
+            }
+            let whole: u64 = whole.parse().map_err(|_| bad())?;
+            let frac: u64 = format!("{frac:0<2}").parse().map_err(|_| bad())?;
+            whole
+                .checked_mul(100)
+                .and_then(|c| c.checked_add(frac))
+                .ok_or_else(bad)?
+        }
+    };
+    if cents == 0 {
+        bail!("invalid cost {s:?}: must be positive");
+    }
+    Ok(ohara_core::task::CostCents(cents))
 }
 
 /// Parse `--until`: an RFC 3339 timestamp, or `HH:MM` today in local time.

@@ -133,6 +133,23 @@ fn union_protected(template: &[String], drafted: Vec<String>) -> Vec<String> {
     out
 }
 
+/// Charge every drafting attempt's reported cost (round 0) to the task.
+async fn charge_drafting(store: &dyn TaskStore, task: &TaskRecord) -> Result<()> {
+    let spent: u64 = store
+        .list_steps(&task.id)
+        .await?
+        .iter()
+        .filter(|s| s.round == 0)
+        .filter_map(|s| s.cost.map(|c| c.0))
+        .sum();
+    if spent > 0 {
+        store
+            .add_cost(&task.id, ohara_core::task::CostCents(spent))
+            .await?;
+    }
+    Ok(())
+}
+
 fn read_draft(path: &Path) -> Result<Contract> {
     let len = std::fs::metadata(path)
         .map_err(|e| Error::Contract(format!("agent wrote no draft at {}: {e}", path.display())))?
@@ -272,6 +289,7 @@ pub(crate) async fn draft_in(
         || !git.hidden_files()?.is_empty();
     crate::supervisor::reset_to(&git, owned.as_deref(), &head)?;
     let modified = dirty || stray_ignored;
+    charge_drafting(store, task).await?;
     let (outcome, _) = ran?;
 
     let drafted = match outcome.status {
@@ -295,9 +313,11 @@ pub(crate) async fn draft_in(
             }
             let (fallback, note) = fallback_for_repo(template, cwd);
             parts.extend(note);
+            // Re-read: drafting's cost was just added to the stored task.
+            let current = store.get_task(&task.id).await?;
             let record = TaskRecord {
                 detail: Some(parts.join("; ")),
-                ..task.clone()
+                ..current.unwrap_or_else(|| task.clone())
             };
             // Guarded: a `stop` during drafting must not be reverted.
             if !store.update_task_if(&record, task.state).await? {

@@ -201,13 +201,17 @@ pub async fn create_flow(
         bail!("give an outcome: ohara task \"<outcome>\" --for 2h");
     };
     let budget = resolve_budget(&args, now)?;
+    let max_cost = match &args.max_cost {
+        Some(c) => Some(clock::parse_cost(c)?),
+        None => HarnessConfig::default_cost_ceiling_default()?,
+    };
     let opts = CreateOpts {
         outcome,
         budget,
         workflow: args.workflow,
         repo: args.repo,
         push: args.push,
-        max_cost: None,
+        max_cost,
     };
     let task = create::create_until(store, runner, opts, now, supervise::shutdown()).await?;
     writeln!(out, "task {} drafted", task.id)?;

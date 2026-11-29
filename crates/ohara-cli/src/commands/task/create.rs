@@ -206,7 +206,7 @@ pub async fn create_until(
         branch: branch_for(&id),
         state: TaskState::Drafting,
         deadline: Deadline(deadline),
-        cost_ceiling: None::<CostCents>,
+        cost_ceiling: opts.max_cost,
         cost_spent: CostCents(0),
         contract_hash: None,
         heartbeat_at: None,

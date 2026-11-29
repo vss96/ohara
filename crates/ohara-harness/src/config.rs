@@ -89,6 +89,17 @@ struct RawConfig {
     runtimes: BTreeMap<RuntimeName, RuntimeSpec>,
     #[serde(default)]
     roles: RoleMap,
+    #[serde(default)]
+    budget: RawBudget,
+}
+
+/// `[budget]`: defaults for new tasks.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBudget {
+    /// Default cost ceiling in cents.
+    #[serde(default)]
+    cost_ceiling_cents: Option<u64>,
 }
 
 const ALL_ROLES: [Role; 5] = [
@@ -143,8 +154,26 @@ impl HarnessConfig {
     /// cost_ceiling_cents` in the config file at `path` (`None` when unset
     /// or the file is missing).
     pub fn default_cost_ceiling(path: &Path) -> Result<Option<ohara_core::task::CostCents>> {
-        let _ = path;
-        Ok(None)
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let raw: RawConfig =
+            toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+        match raw.budget.cost_ceiling_cents {
+            Some(0) => Err(Error::Config(format!(
+                "{}: budget.cost_ceiling_cents must be positive",
+                path.display()
+            ))),
+            c => Ok(c.map(ohara_core::task::CostCents)),
+        }
+    }
+
+    /// [`HarnessConfig::default_cost_ceiling`] of `$OHARA_HOME/config.toml`.
+    pub fn default_cost_ceiling_default() -> Result<Option<ohara_core::task::CostCents>> {
+        let home = ohara_core::paths::ohara_home()?;
+        Self::default_cost_ceiling(&home.join("config.toml"))
     }
 
     /// Load `$OHARA_HOME/config.toml`.
