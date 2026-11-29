@@ -773,3 +773,30 @@ async fn ctrl_c_stops_the_foreground_supervisor() {
     assert!(stored.finished_at.is_some());
     assert_eq!(stored.heartbeat_at, None, "resumable at once");
 }
+
+#[tokio::test]
+async fn approve_takes_the_tighter_cost_ceiling_from_the_contract() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    let mut editor = |path: &Path| -> anyhow::Result<()> {
+        let mut c = ohara_harness::contract::Contract::parse(&std::fs::read_to_string(path)?)?;
+        c.budget.cost_ceiling_cents = Some(250);
+        std::fs::write(path, c.to_toml())?;
+        Ok(())
+    };
+    let run = approve(&env.store, &t.id, now, Some(&mut editor))
+        .await
+        .unwrap();
+    assert_eq!(run.cost_ceiling, Some(CostCents(250)));
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.cost_ceiling, Some(CostCents(250)));
+}

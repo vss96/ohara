@@ -836,3 +836,78 @@ async fn new_ignored_files_are_removed_before_check() {
         "cache dirs on the keep list survive"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_timeout_hands_back_timed_out() {
+    let fx = setup(done_check(), far(), None).await;
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "half.txt", "x\n");
+        Box::pin(async {
+            AgentOutcome {
+                status: AgentStatus::TimedOut,
+                final_message: "killed at deadline".into(),
+                cost: None,
+                exit_code: None,
+            }
+        })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::TimedOut);
+    let task = fx.store.task(&id);
+    assert_eq!(task.detail.as_deref(), Some("deadline"));
+    assert_eq!(fx.store.steps_of(1)[0].state, StepState::Aborted);
+    assert_eq!(fx.head(), fx.task.base_sha);
+    assert!(!fx.worktree.join("half.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_error_hands_back_aborted() {
+    let fx = setup(done_check(), far(), None).await;
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "done.txt", "x\n");
+        // Make the check's log directory impossible to create.
+        std::fs::write(req.cwd.parent().unwrap().join("checks"), "not a dir").unwrap();
+        Box::pin(async { done(None) })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Aborted);
+    let task = fx.store.task(&id);
+    let detail = task.detail.unwrap_or_default();
+    assert!(detail.starts_with("check failed"), "{detail}");
+    assert!(task.finished_at.is_some());
+    assert_eq!(task.heartbeat_at, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tampered_contract_ref_aborts() {
+    let fx = setup(done_check(), far(), None).await;
+    let git = fx.git();
+    let refname = format!("refs/ohara/tasks/{}/contract", fx.task.id);
+    git.run(&["update-ref", "-d", &refname]).unwrap();
+    let other = Contract {
+        outcome: "something easier".into(),
+        protected_paths: vec![],
+        budget: Budget {
+            deadline: fx.task.deadline,
+            cost_ceiling_cents: None,
+        },
+        scripts: vec![],
+        rubrics: vec![],
+    };
+    freeze(&git, &fx.task.id, &other).unwrap();
+    let rt = Scripted::new(move |_, _| Box::pin(async { done(None) }));
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Aborted);
+    assert!(
+        rt.calls().is_empty(),
+        "no agent runs on a tampered contract"
+    );
+    let detail = fx.store.task(&id).detail.unwrap_or_default();
+    assert!(detail.contains("contract hash mismatch"), "{detail}");
+}
