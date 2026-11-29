@@ -160,6 +160,17 @@ impl Supervisor {
             return Ok(Next::Done(End::TimedOut(DEADLINE)));
         };
         let (outcome, last) = ran?;
+        if last.failover_from.is_some() {
+            // Earlier attempts' work was reset away; their proposals must
+            // not be settled against the backup's checkpoint.
+            let started = last.started_at.timestamp_millis();
+            let before = |d: &ohara_core::task::decision::DecisionRecord| {
+                d.round == round
+                    && i64::try_from(d.id.0.timestamp_ms()).unwrap_or(i64::MAX) < started
+            };
+            self.reject_proposed(&run.id, before, "attempt failed over")
+                .await?;
+        }
         match outcome.status {
             AgentStatus::Completed => {
                 run.failed_builds = 0;
