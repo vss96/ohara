@@ -633,6 +633,58 @@ scale_max = 10
     }
 
     #[tokio::test]
+    async fn drafting_exclude_trick_file_is_removed() {
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            let exclude = req.cwd.join(".git/info/exclude");
+            let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
+            text.push_str("evil.txt\n");
+            std::fs::write(&exclude, text).unwrap();
+            std::fs::write(req.cwd.join("evil.txt"), "x").unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert!(!cwd.path().join("evil.txt").exists(), "evil.txt survived");
+        let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
+        assert!(detail.contains("modified"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn drafting_skip_worktree_edit_is_discarded() {
+        let cwd = repo(&[("Cargo.toml", ""), ("a.txt", "orig")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            let g = crate::git::Git::new(&req.cwd);
+            g.run(&["update-index", "--skip-worktree", "a.txt"])
+                .unwrap();
+            std::fs::write(req.cwd.join("a.txt"), "changed").unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(cwd.path().join("a.txt")).unwrap(),
+            "orig"
+        );
+        let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
+        assert!(detail.contains("modified"), "{detail}");
+    }
+
+    #[tokio::test]
     async fn crashed_agent_falls_back_even_if_it_wrote_a_draft() {
         let cwd = repo(&[("Cargo.toml", "")]);
         let task_dir = tempfile::tempdir().unwrap();
