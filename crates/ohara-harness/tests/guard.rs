@@ -423,3 +423,47 @@ fn a_symlinked_script_protects_its_target_and_outside_targets_are_refused() {
     let mut c = contract_running(r#"["./check.sh"]"#);
     assert!(protect_script_files(&mut c, &git).is_err());
 }
+
+// --------------------------- script files: links and literal names (I9 scan 2)
+
+#[test]
+fn a_chained_script_link_is_refused() {
+    let (dir, git) = temp_repo();
+    write(&dir, "real.sh", "exit 0\n");
+    std::os::unix::fs::symlink("real.sh", dir.path().join("hop.sh")).unwrap();
+    std::os::unix::fs::symlink("hop.sh", dir.path().join("check.sh")).unwrap();
+    git.commit_all("base").unwrap();
+    let mut c = contract_running(r#"["./check.sh"]"#);
+    let err = protect_script_files(&mut c, &git).unwrap_err().to_string();
+    assert!(err.contains("check.sh"), "{err}");
+}
+
+#[test]
+fn a_script_under_a_symlinked_directory_is_refused() {
+    let (dir, git) = temp_repo();
+    write(&dir, "tools/check.sh", "exit 0\n");
+    std::os::unix::fs::symlink("tools", dir.path().join("scripts")).unwrap();
+    git.commit_all("base").unwrap();
+    let mut c = contract_running(r#"["./scripts/check.sh"]"#);
+    let err = protect_script_files(&mut c, &git).unwrap_err().to_string();
+    assert!(err.contains("scripts"), "{err}");
+}
+
+#[test]
+fn a_script_name_with_glob_characters_is_protected_literally() {
+    let (dir, git) = temp_repo();
+    write(&dir, "check[ab].py", "assert 1\n");
+    write(&dir, "checka.py", "x = 1\n");
+    let from = git.commit_all("base").unwrap();
+    let mut c = contract_running(r#"["python", "check[ab].py"]"#);
+    protect_script_files(&mut c, &git).unwrap();
+    write(&dir, "checka.py", "x = 2\n");
+    let mid = git.commit_all("free edit").unwrap();
+    assert!(guard(&git, &c, &from, &mid).unwrap().violations.is_empty());
+    write(&dir, "check[ab].py", "pass\n");
+    let to = git.commit_all("protected edit").unwrap();
+    assert_eq!(
+        guard(&git, &c, &mid, &to).unwrap().violations,
+        vec![Violation::ProtectedPathChanged("check[ab].py".into())]
+    );
+}
