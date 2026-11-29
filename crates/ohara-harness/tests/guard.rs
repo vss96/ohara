@@ -346,3 +346,80 @@ fn a_lockfile_may_be_created_but_not_changed() {
         vec![Violation::ProtectedPathChanged("Cargo.lock".into())]
     );
 }
+
+// ------------------------- implicit protections, hardened (I9 scan)
+
+#[test]
+fn nested_manifests_are_protected_and_creating_one_counts() {
+    let c = contract_running(r#"["cargo", "test"]"#);
+    let v = run(&c, &[("crates/x/Cargo.toml", "a\n")], |d| {
+        write(d, "crates/x/Cargo.toml", "[lib]\ntest = false\n")
+    });
+    assert_eq!(
+        v,
+        vec![Violation::ProtectedPathChanged(
+            "crates/x/Cargo.toml".into()
+        )]
+    );
+    let v = run(&c, &[("tests/a.py", "x\n")], |d| {
+        write(d, "tests/sub/conftest.py", "collect_ignore = ['a.py']\n")
+    });
+    assert_eq!(
+        v,
+        vec![Violation::ProtectedPathChanged(
+            "tests/sub/conftest.py".into()
+        )]
+    );
+    for path in [
+        "setup.py",
+        "web/jest.config.js",
+        "web/vitest.config.ts",
+        "tsconfig.base.json",
+        ".npmrc",
+    ] {
+        let v = run(&c, &[("src/a.txt", "x\n")], |d| write(d, path, "x\n"));
+        assert_eq!(
+            v,
+            vec![Violation::ProtectedPathChanged(path.into())],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_git_failure_while_protecting_script_files_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_repo = Git::new(dir.path().join("missing"));
+    let mut c = contract_running(r#"["sh", "-c", "./check.sh"]"#);
+    assert!(protect_script_files(&mut c, &not_a_repo).is_err());
+}
+
+#[test]
+fn a_symlinked_script_protects_its_target_and_outside_targets_are_refused() {
+    let (dir, git) = temp_repo();
+    write(&dir, "scripts/real.sh", "exit 0\n");
+    std::os::unix::fs::symlink("scripts/real.sh", dir.path().join("check.sh")).unwrap();
+    git.commit_all("base").unwrap();
+    let mut c = contract_running(r#"["./check.sh"]"#);
+    protect_script_files(&mut c, &git).unwrap();
+    assert!(
+        c.protected_paths.iter().any(|p| p == "check.sh"),
+        "{:?}",
+        c.protected_paths
+    );
+    assert!(
+        c.protected_paths.iter().any(|p| p == "scripts/real.sh"),
+        "{:?}",
+        c.protected_paths
+    );
+
+    let (dir, git) = temp_repo();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("evil.sh"), "exit 0\n").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("evil.sh"), dir.path().join("check.sh"))
+        .unwrap();
+    write(&dir, "seed.txt", "x\n");
+    git.commit_all("base").unwrap();
+    let mut c = contract_running(r#"["./check.sh"]"#);
+    assert!(protect_script_files(&mut c, &git).is_err());
+}
