@@ -10,7 +10,8 @@ use std::path::PathBuf;
 
 /// Resolve the on-disk root for ohara state.
 ///
-/// Honors `$OHARA_HOME` if set; otherwise falls back to `$HOME/.ohara`
+/// Honors `$OHARA_HOME` if set (made absolute against the current
+/// directory when relative); otherwise falls back to `$HOME/.ohara`
 /// (or `$USERPROFILE/.ohara` on Windows). Returns `OhraError::Config`
 /// if no suitable home directory is set.
 pub fn ohara_home() -> Result<PathBuf> {
@@ -24,7 +25,11 @@ pub fn ohara_home() -> Result<PathBuf> {
 /// (`$OHARA_HOME`) wins, else `<user_home>/.ohara`.
 fn home_from(ohara_home: Option<String>, user_home: Option<String>) -> Result<PathBuf> {
     if let Some(s) = ohara_home {
-        return Ok(PathBuf::from(s));
+        // Absolute once, here: git runs from the repo or a task worktree
+        // while files resolve against the process cwd, so a relative home
+        // would point the two at different places.
+        return std::path::absolute(&s)
+            .map_err(|e| OhraError::Config(format!("resolving OHARA_HOME {s:?}: {e}")));
     }
     let home = user_home.ok_or_else(|| OhraError::Config("HOME or USERPROFILE not set".into()))?;
     Ok(PathBuf::from(home).join(".ohara"))
