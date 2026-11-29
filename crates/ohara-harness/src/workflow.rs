@@ -22,6 +22,7 @@ const STARTERS: [(&str, &str); 3] = [
 
 /// The default contract pieces a workflow contributes to a task.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractTemplate {
     /// Paths agents may never change.
     #[serde(default)]

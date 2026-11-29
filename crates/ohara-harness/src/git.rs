@@ -142,9 +142,10 @@ impl Git {
         self.run(&["clean", "-ffd"]).map(|_| ())
     }
 
-    /// `git status --porcelain` output (empty when the tree is clean).
+    /// `git status --porcelain` output (empty when the tree is clean), listing
+    /// every untracked file whatever `status.showUntrackedFiles` says.
     pub fn status_porcelain(&self) -> Result<String> {
-        self.run(&["status", "--porcelain"])
+        self.run(&["status", "--porcelain", "--untracked-files=all"])
     }
 
     /// Stage everything (`git add -A`, tracked and untracked) and commit it,
