@@ -10,7 +10,7 @@ use crate::storage_impl::with_conn;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool_sqlite::Pool;
-use ohara_core::task::decision::DecisionRecord;
+use ohara_core::task::decision::{DecisionId, DecisionRecord, Verdict};
 use ohara_core::task::{
     CostCents, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
 };
@@ -349,5 +349,15 @@ impl TaskStore for SqliteTaskStore {
             expect_one(n, "task")
         })
         .await
+    }
+
+    async fn set_verdict(
+        &self,
+        id: &DecisionId,
+        verdict: Verdict,
+        note: Option<String>,
+    ) -> Result<()> {
+        let _ = (id, verdict, note);
+        Ok(())
     }
 }

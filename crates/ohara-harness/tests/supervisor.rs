@@ -13,7 +13,7 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ohara_core::task::decision::{
-    Assumption, CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence,
+    Assumption, CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence, Verdict,
 };
 use ohara_core::task::{
     CostCents, Deadline, Outcome, Role, RuntimeName, StateChange, StepRecord, StepState, TaskId,
@@ -245,6 +245,14 @@ impl TaskStore for MemStore {
     }
     async fn clear_heartbeat(&self, id: &TaskId) -> ohara_core::Result<()> {
         self.edit_task(id, |t| t.heartbeat_at = None);
+        Ok(())
+    }
+    async fn set_verdict(
+        &self,
+        _: &DecisionId,
+        _: Verdict,
+        _: Option<String>,
+    ) -> ohara_core::Result<()> {
         Ok(())
     }
 }

@@ -175,6 +175,33 @@ async fn put_decision_upserts_and_lists_by_task() {
 }
 
 #[tokio::test]
+async fn set_verdict_touches_only_the_verdict_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(&dir).await;
+    let t = task(1_000);
+    let mut d = decision(t.id, "a");
+    d.state = DecisionState::Settled;
+    s.put_decision(&d).await.unwrap();
+    s.set_verdict(&d.id, Verdict::Upheld, Some("fine".into()))
+        .await
+        .unwrap();
+    d.human_verdict = Some(Verdict::Upheld);
+    d.verdict_note = Some("fine".into());
+    assert_eq!(s.list_decisions(&t.id).await.unwrap(), vec![d.clone()]);
+    s.set_verdict(&d.id, Verdict::Overturned, None)
+        .await
+        .unwrap();
+    let got = &s.list_decisions(&t.id).await.unwrap()[0];
+    assert_eq!(got.human_verdict, Some(Verdict::Overturned));
+    assert_eq!(got.verdict_note, None);
+    let unknown = ohara_core::task::decision::DecisionId::new();
+    assert!(s
+        .set_verdict(&unknown, Verdict::Upheld, None)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn list_decisions_is_chronological_within_and_across_rounds() {
     let dir = tempfile::tempdir().unwrap();
     let s = open(&dir).await;

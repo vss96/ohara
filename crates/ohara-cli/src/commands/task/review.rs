@@ -145,3 +145,8 @@ pub async fn review_interactive(
     }
     Ok(written)
 }
+
+/// Rebuild `summary.md` and `review.html` so they show the verdicts.
+pub async fn regenerate_reports(_store: &dyn TaskStore, _id: &TaskId) -> Result<()> {
+    Ok(())
+}

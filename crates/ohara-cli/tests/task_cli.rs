@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, CreateOpts};
-use ohara_cli::commands::task::review::{apply_json, review_interactive};
+use ohara_cli::commands::task::review::{apply_json, regenerate_reports, review_interactive};
 use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise, supervise_until};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
@@ -371,6 +371,14 @@ impl TaskStore for Flaky<'_> {
     }
     async fn clear_heartbeat(&self, id: &TaskId) -> ohara_core::Result<()> {
         self.inner.clear_heartbeat(id).await
+    }
+    async fn set_verdict(
+        &self,
+        id: &ohara_core::task::decision::DecisionId,
+        verdict: ohara_core::task::decision::Verdict,
+        note: Option<String>,
+    ) -> ohara_core::Result<()> {
+        self.inner.set_verdict(id, verdict, note).await
     }
 }
 
@@ -1123,6 +1131,10 @@ mod review {
         )
         .await
         .unwrap();
+        let mut done = t.clone();
+        done.state = TaskState::Succeeded;
+        done.finished_at = Some(Utc::now());
+        env.store.update_task(&done).await.unwrap();
         for d in ds {
             let mut d = (*d).clone();
             d.task_id = t.id;
@@ -1212,6 +1224,97 @@ mod review {
             None,
             "all or nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn review_refuses_tasks_that_have_not_finished() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(t.state, TaskState::AwaitingApproval);
+        let err = apply_json(&env.store, &t.id, "[]").await.unwrap_err();
+        assert!(err.to_string().contains("not finished"), "{err}");
+        let mut out = Vec::new();
+        let mut ask = |_: &str| -> anyhow::Result<String> { Ok(String::new()) };
+        assert!(review_interactive(&env.store, &t.id, &mut out, &mut ask)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn review_strips_terminal_escapes_from_agent_text() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let d = decision(
+            &t0,
+            "pick\u{1b}]0;owned\u{7}\nnext",
+            CostIfWrong::High,
+            DecisionState::Settled,
+        );
+        let t = task_with(&env, &[&d]).await;
+        let mut out = Vec::new();
+        let mut ask = |_: &str| -> anyhow::Result<String> { Ok(String::new()) };
+        review_interactive(&env.store, &t.id, &mut out, &mut ask)
+            .await
+            .unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_regenerates_the_reports_with_the_verdicts() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let a = decision(
+            &t0,
+            "which-store?",
+            CostIfWrong::High,
+            DecisionState::Settled,
+        );
+        let t = task_with(&env, &[&a]).await;
+        let json = format!(
+            r#"[{{"decision_id":"{}","verdict":"overturned","note":"nope"}}]"#,
+            a.id.0
+        );
+        apply_json(&env.store, &t.id, &json).await.unwrap();
+        regenerate_reports(&env.store, &t.id).await.unwrap();
+        let dir = ohara_core::paths::ohara_home()
+            .unwrap()
+            .join("tasks")
+            .join(t.id.to_string());
+        let md = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(
+            md.contains("which-store") && md.contains("overturned"),
+            "{md}"
+        );
+        let html = std::fs::read_to_string(dir.join("review.html")).unwrap();
+        assert!(html.contains("which-store") && html.contains("overturned"));
     }
 
     #[tokio::test]

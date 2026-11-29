@@ -204,6 +204,14 @@ mod tests {
         async fn clear_heartbeat(&self, _: &ohara_core::task::TaskId) -> ohara_core::Result<()> {
             Ok(())
         }
+        async fn set_verdict(
+            &self,
+            _: &ohara_core::task::decision::DecisionId,
+            _: ohara_core::task::decision::Verdict,
+            _: Option<String>,
+        ) -> ohara_core::Result<()> {
+            Ok(())
+        }
         async fn create_task(&self, _t: &TaskRecord) -> CoreResult<()> {
             Ok(())
         }
