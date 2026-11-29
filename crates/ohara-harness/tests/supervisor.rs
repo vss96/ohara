@@ -1360,3 +1360,44 @@ async fn a_failed_over_attempts_proposals_are_rejected_not_settled() {
     );
     assert_eq!(fx.store.decision(ids[1]).state, DecisionState::Settled);
 }
+
+// ------------------------------------------- settle on resume (M2)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_settles_the_committed_rounds_open_proposals() {
+    let fx = setup(done_check(), far(), None).await;
+    let id = fx.task.id;
+    // A crash between Commit and CheckContract: round 1 is committed, its
+    // proposal still open, no check ran.
+    std::fs::write(fx.worktree.join("done.txt"), "x\n").unwrap();
+    let sha = fx.git().commit_all("ohara: round 1").unwrap();
+    fx.store.edit_task(&id, |t| t.round = 1);
+    let proposal = fx.store.propose(&id, "keep it simple?");
+    fx.store
+        .record_step(&StepRecord {
+            task_id: id,
+            round: 1,
+            seq: 0,
+            role: Role::Builder,
+            runtime: RuntimeName("scripted".into()),
+            model: None,
+            state: StepState::Passed,
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+            head_sha: Some(sha.clone()),
+            cost: None,
+            failover_from: None,
+            transcript: fx.worktree.join("../t.log"),
+            summary: None,
+        })
+        .await
+        .unwrap();
+    let rt = Scripted::new(move |_, _| Box::pin(async { done(None) }));
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded, "the kept checkpoint passes");
+    assert!(rt.calls().is_empty(), "no new round was needed");
+    let d = fx.store.decision(proposal);
+    assert_eq!(d.state, DecisionState::Settled);
+    assert_eq!(d.checkpoint_sha.as_deref(), Some(sha.as_str()));
+}
