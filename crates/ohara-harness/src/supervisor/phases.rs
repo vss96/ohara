@@ -6,7 +6,7 @@ use ohara_core::task::{CostCents, Role, RuntimeName, StepRecord, StepState};
 use super::clock::DEADLINE;
 use super::isolation::Baseline;
 use super::resume::BASELINE_FILE;
-use super::{blocking, prompt, reset_to, unwind, End, Next, Phase, Run, Supervisor};
+use super::{blocking, prompt, unwind, End, Next, Phase, Run, Supervisor};
 use crate::agent::{AgentRequest, AgentStatus};
 use crate::contract::check::check;
 use crate::decisions::{settle_round, Settlement};
@@ -348,9 +348,15 @@ impl Supervisor {
             rejected = settled.rejected,
             "contract checked"
         );
-        // Scripts may leave untracked output; the next round starts clean.
-        let (git, sha) = (self.git.clone(), run.checkpoint.clone());
-        blocking(move || reset_to(&git, &sha)).await?;
+        // Scripts and assumption checks ran builder-authored code: undo
+        // metadata edits and new ignored files, so the next round (and its
+        // baseline) starts clean.
+        let (git, sha, base) = (
+            self.git.clone(),
+            run.checkpoint.clone(),
+            run.baseline.clone(),
+        );
+        blocking(move || unwind(&git, base.as_ref(), &sha)).await?;
         if report.satisfied {
             return Ok(Next::To(Phase::HandBack));
         }
