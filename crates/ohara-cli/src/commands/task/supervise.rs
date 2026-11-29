@@ -177,6 +177,13 @@ pub async fn stop(store: &dyn TaskStore, id: &TaskId, now: DateTime<Utc>) -> Res
     get(store, id).await
 }
 
+/// What `ohara task stop` reports for `before`, the task as it was just
+/// before it was stopped.
+pub fn stop_message(before: &TaskRecord, now: DateTime<Utc>) -> String {
+    let _ = (before, now);
+    String::new()
+}
+
 /// Make `id` resumable: a running or stopped task whose deadline is still
 /// ahead and whose heartbeat is stale or cleared. A task whose supervisor is
 /// still heartbeating is refused, whatever its state.

@@ -12,7 +12,9 @@ use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, create_until, CreateOpts};
 use ohara_cli::commands::task::review::{apply_json, regenerate_reports, review_interactive};
-use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise, supervise_until};
+use ohara_cli::commands::task::supervise::{
+    prepare_resume, stop, stop_message, supervise, supervise_until,
+};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
 use ohara_core::task::decision::DecisionRecord;
@@ -759,12 +761,13 @@ async fn resume_needs_an_interrupted_or_stopped_task() {
     assert_eq!(resumed.state, TaskState::Running);
     assert_eq!(resumed.finished_at, None);
 
+    // Past its deadline it still resumes: straight into hand-back.
     stop(&env.store, &t.id, much_later).await.unwrap();
     let past_deadline = resumed.deadline.0 + Duration::seconds(1);
-    let err = prepare_resume(&env.store, &t.id, past_deadline)
+    let resumed = prepare_resume(&env.store, &t.id, past_deadline)
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("deadline"), "{err}");
+        .unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
 }
 
 #[tokio::test]
@@ -1454,4 +1457,49 @@ async fn resume_refuses_a_task_that_was_never_approved() {
     assert!(err.to_string().contains("never approved"), "{err}");
     let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
     assert_eq!(stored.state, TaskState::Stopped, "left as it was");
+}
+
+// ------------------------------------------------------ lifecycle (I4)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_task_past_its_deadline_resumes_into_hand_back() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let long_ago = Utc::now() - Duration::hours(3);
+    let t = approved(&env, long_ago).await;
+    assert!(t.deadline.0 < Utc::now(), "the deadline has passed");
+    let resumed = prepare_resume(&env.store, &t.id, Utc::now()).await.unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    let done = supervise(store, runner(), &t.id, &mut out).await.unwrap();
+    assert_eq!(done.state, TaskState::TimedOut);
+    assert_eq!(done.detail.as_deref(), Some("deadline"));
+    assert_eq!(done.heartbeat_at, None);
+}
+
+#[test]
+fn stop_message_says_whether_a_supervisor_will_hand_back() {
+    let now = Utc::now();
+    let base = task_for_view();
+    let live = TaskRecord {
+        state: TaskState::Running,
+        heartbeat_at: Some(now),
+        ..base.clone()
+    };
+    assert!(stop_message(&live, now).contains("hands back"));
+    let dead = TaskRecord {
+        heartbeat_at: Some(now - Duration::minutes(10)),
+        ..live.clone()
+    };
+    let msg = stop_message(&dead, now);
+    assert!(msg.contains("no supervisor is running"), "{msg}");
+    assert!(msg.contains("ohara task resume"), "{msg}");
+    let draft = TaskRecord {
+        state: TaskState::AwaitingApproval,
+        contract_hash: None,
+        heartbeat_at: None,
+        ..base
+    };
+    assert!(stop_message(&draft, now).contains("never approved"));
 }
