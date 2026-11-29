@@ -27,6 +27,8 @@ pub struct CreateOpts {
     pub workflow: String,
     /// Repository (or any directory inside it) to work on.
     pub repo: PathBuf,
+    /// `--push`: allow hand-back to push and open draft PRs.
+    pub push: bool,
 }
 
 /// The branch a task works on: `ohara/<id, lowercase>`.
@@ -192,6 +194,7 @@ pub async fn create(
         created_at: now,
         finished_at: None,
         detail: for_budget.map(|d| encode_for(d, None)),
+        push: opts.push,
     };
     store.create_task(&task).await?;
     match build(store, runner, &task, &workflow, top.clone(), for_budget).await {

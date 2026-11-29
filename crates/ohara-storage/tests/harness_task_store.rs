@@ -31,6 +31,7 @@ fn task(created_ms: i64) -> TaskRecord {
         created_at: ts(created_ms),
         finished_at: None,
         detail: None,
+        push: false,
     }
 }
 
@@ -84,6 +85,16 @@ async fn open(dir: &tempfile::TempDir) -> SqliteTaskStore {
     SqliteTaskStore::open(&dir.path().join("harness.sqlite"))
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn push_flag_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(&dir).await;
+    let mut t = task(1);
+    t.push = true;
+    s.create_task(&t).await.unwrap();
+    assert!(s.get_task(&t.id).await.unwrap().unwrap().push);
 }
 
 #[tokio::test]

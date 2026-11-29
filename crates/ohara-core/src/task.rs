@@ -188,6 +188,10 @@ pub struct TaskRecord {
     pub finished_at: Option<DateTime<Utc>>,
     /// Free-form detail about the final state.
     pub detail: Option<String>,
+    /// The user passed `--push` at creation: hand-back may push increment
+    /// branches and open draft PRs. Without it nothing leaves the machine.
+    #[serde(default)]
+    pub push: bool,
 }
 
 /// Which part an agent plays in a step.

@@ -384,6 +384,7 @@ mod tests {
             created_at: Utc::now(),
             finished_at: None,
             detail: None,
+            push: false,
         }
     }
 

@@ -420,6 +420,7 @@ mod tests {
             created_at: Utc.timestamp_millis_opt(1_000).single().unwrap(),
             finished_at: None,
             detail: None,
+            push: false,
         }
     }
 

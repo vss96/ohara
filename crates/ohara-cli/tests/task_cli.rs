@@ -102,6 +102,7 @@ fn opts(env: &Env, budget: Budget) -> CreateOpts {
         budget,
         workflow: "feature".into(),
         repo: env.repo.path().to_path_buf(),
+        push: false,
     }
 }
 
@@ -140,6 +141,19 @@ async fn detach_leaves_task_awaiting_approval() {
         Git::new(env.repo.path()).head().unwrap(),
         "worktree starts at the repo's HEAD"
     );
+}
+
+#[tokio::test]
+async fn push_flag_is_persisted_on_the_task() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let mut o = opts(&env, Budget::For(Duration::hours(1)));
+    o.push = true;
+    let t = create(&env.store, &env.runner, o, Utc::now())
+        .await
+        .unwrap();
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert!(stored.push);
 }
 
 fn parse_task(argv: &[&str]) -> Result<TaskArgs, clap::Error> {
@@ -216,6 +230,8 @@ fn clap_surface() {
     let resume = parse_task(&["resume", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).unwrap();
     assert!(matches!(resume.command, Some(TaskCmd::Resume { .. })));
     assert!(parse_task(&["stop"]).is_err(), "stop needs an id");
+    assert!(!create.push, "pushing is opt-in");
+    assert!(parse_task(&["x", "--for", "1h", "--push"]).unwrap().push);
     let none = parse_task(&["x"]).unwrap();
     let err = resolve_budget(&none, Utc::now()).unwrap_err();
     assert!(err.to_string().contains("--for"), "{err}");

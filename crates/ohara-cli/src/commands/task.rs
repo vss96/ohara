@@ -54,6 +54,10 @@ pub struct Args {
     /// Draft the contract and exit; approve later with `ohara task approve`.
     #[arg(long)]
     pub detach: bool,
+    /// Let hand-back push increment branches and open draft PRs (needs `git`
+    /// and `gh` credentials). Without it, only local branches are created.
+    #[arg(long)]
+    pub push: bool,
     /// Manage existing tasks.
     #[command(subcommand)]
     pub command: Option<TaskCmd>,
@@ -169,6 +173,7 @@ pub async fn create_flow(
         budget,
         workflow: args.workflow,
         repo: args.repo,
+        push: args.push,
     };
     let task = create::create(store, runner, opts, now).await?;
     writeln!(out, "task {} drafted", task.id)?;
