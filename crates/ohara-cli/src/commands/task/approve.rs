@@ -166,12 +166,16 @@ pub async fn approve(
     let pending = pending_path(id)?;
     let text = std::fs::read_to_string(&pending)
         .with_context(|| format!("reading the drafted contract {}", pending.display()))?;
-    let base = match editor {
+    let (base, now) = match editor {
         Some(ed) => {
+            let started = std::time::Instant::now();
             let edited = edit_loop(&text, &task_dir(id)?.join("contract.edit.toml"), ed)?;
             std::fs::write(&pending, edited.to_toml())?;
             std::fs::write(shown_path(id)?, edited.hash().to_string())?;
-            edited
+            // The editor may stay open for a while; time the budget from
+            // when it returns.
+            let elapsed = chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            (edited, now + elapsed)
         }
         None => {
             let parsed = Contract::parse(&text)?;
@@ -181,7 +185,7 @@ pub async fn approve(
                     "contract changed since it was shown; re-run with --edit to review: ohara task approve {id} --edit"
                 );
             }
-            parsed
+            (parsed, now)
         }
     };
 
@@ -207,6 +211,16 @@ pub async fn approve(
     let task_id = *id;
     let frozen =
         blocking(move || freeze_or_recover(&Git::new(&worktree), &task_id, &contract)).await?;
+    if frozen.budget.deadline.0 <= now {
+        bail!(
+            "task {id}: the deadline frozen by an earlier attempt ({}) has already passed; \
+             delete {} (git -C {} update-ref -d {}) and approve again",
+            frozen.budget.deadline.0,
+            ref_name(id),
+            worktree_path(id)?.display(),
+            ref_name(id),
+        );
+    }
 
     let cost_ceiling = tighter_ceiling(
         task.cost_ceiling,
