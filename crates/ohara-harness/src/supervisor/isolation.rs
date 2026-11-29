@@ -342,6 +342,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_baseline_saved_with_string_ignored_paths_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("round-baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"meta":[["/x/info/exclude",null]],"ignored":["build.log","target/"]}"#,
+        )
+        .unwrap();
+        let base = Baseline::load(&path).unwrap().unwrap();
+        let want: BTreeSet<Vec<u8>> = [b"build.log".to_vec(), b"target/".to_vec()].into();
+        assert_eq!(base.ignored, want);
+        base.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("build.log"), "saved as bytes: {text}");
+        assert_eq!(Baseline::load(&path).unwrap().unwrap().ignored, want);
+    }
+
+    #[test]
     fn keep_list_matches_any_component() {
         assert!(kept(b"target/"));
         assert!(kept(b"web/node_modules/"));
