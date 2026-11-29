@@ -139,7 +139,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 
 /// Put the worktree back at `sha`: clear index flags that hide files from
 /// git, reset hard, and remove untracked files (ignored files are kept).
-fn reset_to(git: &Git, sha: &str) -> Result<()> {
+pub(crate) fn reset_to(git: &Git, sha: &str) -> Result<()> {
     let hidden = git.hidden_files()?;
     // `update-index` honours only the last mark flag, so one call per flag.
     let flags: &[&str] = match hidden.is_empty() {
@@ -157,7 +157,7 @@ fn reset_to(git: &Git, sha: &str) -> Result<()> {
 
 /// Undo a round: restore git metadata and drop new ignored files (when a
 /// pre-build baseline exists), then [`reset_to`] the checkpoint.
-fn unwind(git: &Git, baseline: Option<&Baseline>, sha: &str) -> Result<()> {
+pub(crate) fn unwind(git: &Git, baseline: Option<&Baseline>, sha: &str) -> Result<()> {
     if let Some(b) = baseline {
         b.restore_meta()?;
         b.remove_new_ignored(git)?;
