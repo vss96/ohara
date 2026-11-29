@@ -76,12 +76,14 @@ pub enum TaskCmd {
         #[arg(long)]
         edit: bool,
     },
-    /// Stop a task; its supervisor hands back at the last checkpoint.
+    /// Stop a task; a running supervisor hands back at the last checkpoint
+    /// (an interrupted one hands back on `resume`).
     Stop {
         /// Task id.
         id: String,
     },
-    /// Resume an interrupted or stopped task from its last checkpoint.
+    /// Resume an interrupted or stopped task from its last checkpoint (past
+    /// its deadline: hand back at once).
     Resume {
         /// Task id.
         id: String,
@@ -202,7 +204,7 @@ pub async fn create_flow(
         repo: args.repo,
         push: args.push,
     };
-    let task = create::create(store, runner, opts, now).await?;
+    let task = create::create_until(store, runner, opts, now, supervise::shutdown()).await?;
     writeln!(out, "task {} drafted", task.id)?;
     writeln!(out, "{}", std::fs::read_to_string(pending_path(&task.id)?)?)?;
     writeln!(out, "{SANDBOX_WARNING}")?;
@@ -286,11 +288,9 @@ pub async fn run(args: Args) -> Result<()> {
         }
         Some(TaskCmd::Stop { id }) => {
             let id: TaskId = id.parse()?;
-            let t = supervise::stop(&*store, &id, now).await?;
-            println!(
-                "task {} stopped; its supervisor hands back at the last checkpoint",
-                t.id
-            );
+            let before = get(&store, &id.to_string()).await?;
+            supervise::stop(&*store, &id, now).await?;
+            println!("{}", supervise::stop_message(&before, now));
             Ok(())
         }
         Some(TaskCmd::Resume { id }) => {

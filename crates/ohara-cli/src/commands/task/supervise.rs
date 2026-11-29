@@ -22,21 +22,40 @@ async fn get(store: &dyn TaskStore, id: &TaskId) -> Result<TaskRecord> {
         .with_context(|| format!("no task {id}"))
 }
 
+/// Resolves when the CLI is told to end: Ctrl-C (SIGINT), SIGTERM (`kill`)
+/// or SIGHUP (the terminal closed). Callers then drop their work, which
+/// kills the agent's process group, instead of dying with an orphaned agent
+/// still editing the worktree. A signal that cannot be listened for is
+/// skipped with a warning.
+pub async fn shutdown() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let listen = |kind: SignalKind, name: &'static str| async move {
+        match signal(kind) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("cannot listen for {name}: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = listen(SignalKind::interrupt(), "SIGINT") => {}
+        _ = listen(SignalKind::terminate(), "SIGTERM") => {}
+        _ = listen(SignalKind::hangup(), "SIGHUP") => {}
+    }
+}
+
 /// Run the supervisor for `id` until it hands back, then report the result.
-/// Ctrl-C stops the task (see [`supervise_until`]).
+/// Ctrl-C, SIGTERM or SIGHUP stops the task (see [`supervise_until`]).
 pub async fn supervise(
     store: Arc<dyn TaskStore>,
     runner: RoleRunner,
     id: &TaskId,
     out: &mut dyn Write,
 ) -> Result<TaskRecord> {
-    let ctrl_c = async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::warn!("cannot listen for Ctrl-C: {e}");
-            std::future::pending::<()>().await;
-        }
-    };
-    supervise_until(store, runner, id, out, ctrl_c).await
+    supervise_until(store, runner, id, out, shutdown()).await
 }
 
 /// `runner` with the task's workflow role overrides applied. A workflow that
@@ -174,8 +193,28 @@ pub async fn stop(store: &dyn TaskStore, id: &TaskId, now: DateTime<Utc>) -> Res
     get(store, id).await
 }
 
-/// Make `id` resumable: a running or stopped task whose deadline is still
-/// ahead and whose heartbeat is stale or cleared. A task whose supervisor is
+/// What `ohara task stop` reports for `before`, the task as it was just
+/// before it was stopped.
+pub fn stop_message(before: &TaskRecord, now: DateTime<Utc>) -> String {
+    let id = before.id;
+    if before.contract_hash.is_none() {
+        return format!(
+            "task {id} stopped; it was never approved, so there is nothing to hand back"
+        );
+    }
+    if before.state == TaskState::Running && heartbeat_is_fresh(before, now) {
+        return format!(
+            "task {id} stopped; its supervisor hands back at the last checkpoint once the current step ends (seconds while an agent works)"
+        );
+    }
+    format!(
+        "task {id} stopped; no supervisor is running it, so nothing was handed back yet: run `ohara task resume {id}` to hand back its last checkpoint"
+    )
+}
+
+/// Make `id` resumable: an approved running or stopped task whose heartbeat
+/// is stale or cleared and none of whose agent process groups is alive. A task past its deadline resumes too: its supervisor
+/// unwinds the interrupted round and goes straight to hand-back. A task whose supervisor is
 /// still heartbeating is refused, whatever its state.
 pub async fn prepare_resume(
     store: &dyn TaskStore,
@@ -191,18 +230,25 @@ pub async fn prepare_resume(
             (now - at).num_seconds()
         );
     }
+    // A supervisor killed outright (SIGKILL, a crash) leaves its agent's
+    // group running in the worktree: a second agent must not join it.
+    let groups = ohara_harness::agent::process::live_agent_groups(&task_dir(id)?);
+    if let Some(pgid) = groups.first() {
+        bail!(
+            "task {id}: an agent process group from an earlier supervisor is still running (pgid {pgid}); stop it first: kill -- -{pgid}"
+        );
+    }
+    if task.contract_hash.is_none() {
+        bail!(
+            "task {id} was never approved (stopped before its contract was frozen); start a new task instead"
+        );
+    }
     match task.state {
         TaskState::Running | TaskState::Stopped => {}
         other => bail!(
             "task {id} is {}; only interrupted or stopped tasks resume",
             other.as_str()
         ),
-    }
-    if task.deadline.0 <= now {
-        bail!(
-            "task {id}: its deadline {} has passed",
-            task.deadline.0.to_rfc3339()
-        );
     }
     let change = StateChange {
         to: TaskState::Running,

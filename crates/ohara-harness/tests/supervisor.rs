@@ -1275,3 +1275,129 @@ async fn execution_relevant_config_is_reverted_and_the_rest_kept() {
         "the unrelated key is not reverted"
     );
 }
+
+// -------------------------------------------------- lifecycle (I3)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_task_without_a_frozen_contract_is_aborted_not_stuck() {
+    let fx = setup(done_check(), far(), None).await;
+    fx.store.edit_task(&fx.task.id, |t| t.contract_hash = None);
+    let rt = Scripted::new(move |_, _| Box::pin(async { done(None) }));
+    let state = fx.supervisor(rt.clone()).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Aborted);
+    assert!(rt.calls().is_empty(), "no agent ran");
+    let t = fx.store.task(&fx.task.id);
+    assert_eq!(t.heartbeat_at, None);
+    assert!(t.detail.unwrap_or_default().contains("frozen contract"));
+}
+
+// --------------------------------------------- stop during a build (I7)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_a_long_build_is_seen_within_seconds() {
+    let fx = setup(done_check(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "done.txt", "x\n");
+        let store = store.clone();
+        Box::pin(async move {
+            // `ohara task stop` lands while the builder is busy for hours.
+            store.edit_task(&id, |t| t.state = TaskState::Stopped);
+            std::future::pending::<()>().await;
+            done(None)
+        })
+    });
+    let sup = fx
+        .supervisor(rt.clone())
+        .with_stop_poll(StdDuration::from_millis(100));
+    let state = tokio::time::timeout(StdDuration::from_secs(10), sup.run(&id))
+        .await
+        .expect("stop must end the build promptly")
+        .unwrap();
+
+    assert_eq!(state, TaskState::Stopped);
+    assert_eq!(fx.store.steps_of(1)[0].state, StepState::Aborted);
+    assert!(!fx.worktree.join("done.txt").exists(), "round discarded");
+    assert_eq!(fx.subjects(), vec!["init"]);
+}
+
+// ------------------------------------- failed-over proposals (I8)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_over_attempts_proposals_are_rejected_not_settled() {
+    let fx = setup(done_check(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let (s1, i1) = (store.clone(), ids.clone());
+    let primary = Scripted::named("primary", move |_, _| {
+        i1.lock().unwrap().push(s1.propose(&id, "primary's idea?"));
+        Box::pin(async {
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+            crashed()
+        })
+    });
+    let (s2, i2) = (store.clone(), ids.clone());
+    let backup = Scripted::named("backup", move |_, req| {
+        i2.lock().unwrap().push(s2.propose(&id, "backup's idea?"));
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let sup = Supervisor::new(
+        fx.store.clone() as Arc<dyn TaskStore>,
+        failover_runner(primary, backup),
+        fx.git(),
+    );
+    let state = sup.run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    let ids = ids.lock().unwrap().clone();
+    let failed = fx.store.decision(ids[0]);
+    assert_eq!(failed.state, DecisionState::Rejected);
+    assert_eq!(
+        failed.rejected_reason.as_deref(),
+        Some("attempt failed over")
+    );
+    assert_eq!(fx.store.decision(ids[1]).state, DecisionState::Settled);
+}
+
+// ------------------------------------------- settle on resume (M2)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_settles_the_committed_rounds_open_proposals() {
+    let fx = setup(done_check(), far(), None).await;
+    let id = fx.task.id;
+    // A crash between Commit and CheckContract: round 1 is committed, its
+    // proposal still open, no check ran.
+    std::fs::write(fx.worktree.join("done.txt"), "x\n").unwrap();
+    let sha = fx.git().commit_all("ohara: round 1").unwrap();
+    fx.store.edit_task(&id, |t| t.round = 1);
+    let proposal = fx.store.propose(&id, "keep it simple?");
+    fx.store
+        .record_step(&StepRecord {
+            task_id: id,
+            round: 1,
+            seq: 0,
+            role: Role::Builder,
+            runtime: RuntimeName("scripted".into()),
+            model: None,
+            state: StepState::Passed,
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+            head_sha: Some(sha.clone()),
+            cost: None,
+            failover_from: None,
+            transcript: fx.worktree.join("../t.log"),
+            summary: None,
+        })
+        .await
+        .unwrap();
+    let rt = Scripted::new(move |_, _| Box::pin(async { done(None) }));
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded, "the kept checkpoint passes");
+    assert!(rt.calls().is_empty(), "no new round was needed");
+    let d = fx.store.decision(proposal);
+    assert_eq!(d.state, DecisionState::Settled);
+    assert_eq!(d.checkpoint_sha.as_deref(), Some(sha.as_str()));
+}

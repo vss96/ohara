@@ -10,16 +10,28 @@ use std::path::PathBuf;
 
 /// Resolve the on-disk root for ohara state.
 ///
-/// Honors `$OHARA_HOME` if set; otherwise falls back to `$HOME/.ohara`
+/// Honors `$OHARA_HOME` if set (made absolute against the current
+/// directory when relative); otherwise falls back to `$HOME/.ohara`
 /// (or `$USERPROFILE/.ohara` on Windows). Returns `OhraError::Config`
 /// if no suitable home directory is set.
 pub fn ohara_home() -> Result<PathBuf> {
-    if let Ok(s) = std::env::var("OHARA_HOME") {
-        return Ok(PathBuf::from(s));
-    }
-    let home = std::env::var("HOME")
+    let user = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| OhraError::Config("HOME or USERPROFILE not set".into()))?;
+        .ok();
+    home_from(std::env::var("OHARA_HOME").ok(), user)
+}
+
+/// [`ohara_home`] from explicit values (no environment access): `ohara_home`
+/// (`$OHARA_HOME`) wins, else `<user_home>/.ohara`.
+fn home_from(ohara_home: Option<String>, user_home: Option<String>) -> Result<PathBuf> {
+    if let Some(s) = ohara_home {
+        // Absolute once, here: git runs from the repo or a task worktree
+        // while files resolve against the process cwd, so a relative home
+        // would point the two at different places.
+        return std::path::absolute(&s)
+            .map_err(|e| OhraError::Config(format!("resolving OHARA_HOME {s:?}: {e}")));
+    }
+    let home = user_home.ok_or_else(|| OhraError::Config("HOME or USERPROFILE not set".into()))?;
     Ok(PathBuf::from(home).join(".ohara"))
 }
 
@@ -40,6 +52,16 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn relative_ohara_home_is_made_absolute() {
+        let p = home_from(Some("rel/ohara".into()), None).unwrap();
+        assert!(p.is_absolute(), "{}", p.display());
+        assert!(p.ends_with("rel/ohara"));
+        let p = home_from(None, Some("/h".into())).unwrap();
+        assert_eq!(p, PathBuf::from("/h/.ohara"));
+        assert!(home_from(None, None).is_err());
     }
 
     #[test]

@@ -10,9 +10,11 @@ use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
 use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
-use ohara_cli::commands::task::create::{create, CreateOpts};
+use ohara_cli::commands::task::create::{create, create_until, CreateOpts};
 use ohara_cli::commands::task::review::{apply_json, regenerate_reports, review_interactive};
-use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise, supervise_until};
+use ohara_cli::commands::task::supervise::{
+    prepare_resume, stop, stop_message, supervise, supervise_until,
+};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
 use ohara_core::task::decision::DecisionRecord;
@@ -759,12 +761,13 @@ async fn resume_needs_an_interrupted_or_stopped_task() {
     assert_eq!(resumed.state, TaskState::Running);
     assert_eq!(resumed.finished_at, None);
 
+    // Past its deadline it still resumes: straight into hand-back.
     stop(&env.store, &t.id, much_later).await.unwrap();
     let past_deadline = resumed.deadline.0 + Duration::seconds(1);
-    let err = prepare_resume(&env.store, &t.id, past_deadline)
+    let resumed = prepare_resume(&env.store, &t.id, past_deadline)
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("deadline"), "{err}");
+        .unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
 }
 
 #[tokio::test]
@@ -861,6 +864,10 @@ impl ohara_harness::agent::AgentRuntime for Hang {
 }
 
 fn hanging_builder(entered: Arc<tokio::sync::Notify>) -> RoleRunner {
+    hanging(ohara_core::task::Role::Builder, entered)
+}
+
+fn hanging(role: ohara_core::task::Role, entered: Arc<tokio::sync::Notify>) -> RoleRunner {
     let name = RuntimeName("hang".into());
     let spec = RuntimeSpec {
         kind: RuntimeKind::Fake,
@@ -871,10 +878,7 @@ fn hanging_builder(entered: Arc<tokio::sync::Notify>) -> RoleRunner {
     };
     let cfg = HarnessConfig {
         runtimes: BTreeMap::from([(name.clone(), spec)]),
-        roles: RoleMap(BTreeMap::from([(
-            ohara_core::task::Role::Builder,
-            vec![name.clone()],
-        )])),
+        roles: RoleMap(BTreeMap::from([(role, vec![name.clone()])])),
     };
     let rt = Arc::new(Hang { name, entered });
     RoleRunner::new(&cfg, move |_, _| {
@@ -1397,4 +1401,133 @@ mod review {
         assert_eq!(h.verdict_note.as_deref(), Some("Why not"));
         assert_eq!(reload(&env, &t, &low).await.human_verdict, None, "skipped");
     }
+}
+
+// ------------------------------------------------------ lifecycle (I3)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_during_drafting_ends_the_task_and_removes_its_worktree() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancel = {
+        let entered = entered.clone();
+        async move { entered.notified().await }
+    };
+    let drafter = hanging(ohara_core::task::Role::Contract, entered);
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        create_until(
+            &env.store,
+            &drafter,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+            cancel,
+        ),
+    )
+    .await
+    .expect("cancel must end drafting");
+    let err = ran.unwrap_err();
+    assert!(format!("{err:#}").contains("interrupted"), "{err:#}");
+    let tasks = env.store.list_tasks().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, TaskState::Aborted, "terminal, not Drafting");
+    let detail = tasks[0].detail.clone().unwrap_or_default();
+    assert!(detail.contains("interrupted"), "{detail}");
+    assert!(!worktree_of(&tasks[0]).exists(), "worktree removed");
+}
+
+#[tokio::test]
+async fn resume_refuses_a_task_that_was_never_approved() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    stop(&env.store, &t.id, now).await.unwrap();
+    let err = prepare_resume(&env.store, &t.id, now + Duration::seconds(120))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("never approved"), "{err}");
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped, "left as it was");
+}
+
+// ------------------------------------------------------ lifecycle (I4)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_task_past_its_deadline_resumes_into_hand_back() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let long_ago = Utc::now() - Duration::hours(3);
+    let t = approved(&env, long_ago).await;
+    assert!(t.deadline.0 < Utc::now(), "the deadline has passed");
+    let resumed = prepare_resume(&env.store, &t.id, Utc::now()).await.unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    let done = supervise(store, runner(), &t.id, &mut out).await.unwrap();
+    assert_eq!(done.state, TaskState::TimedOut);
+    assert_eq!(done.detail.as_deref(), Some("deadline"));
+    assert_eq!(done.heartbeat_at, None);
+}
+
+#[test]
+fn stop_message_says_whether_a_supervisor_will_hand_back() {
+    let now = Utc::now();
+    let base = task_for_view();
+    let live = TaskRecord {
+        state: TaskState::Running,
+        heartbeat_at: Some(now),
+        contract_hash: Some("ab".repeat(32).parse().unwrap()),
+        ..base.clone()
+    };
+    assert!(stop_message(&live, now).contains("hands back"));
+    let dead = TaskRecord {
+        heartbeat_at: Some(now - Duration::minutes(10)),
+        ..live.clone()
+    };
+    let msg = stop_message(&dead, now);
+    assert!(msg.contains("no supervisor is running"), "{msg}");
+    assert!(msg.contains("ohara task resume"), "{msg}");
+    let draft = TaskRecord {
+        state: TaskState::AwaitingApproval,
+        contract_hash: None,
+        heartbeat_at: None,
+        ..base
+    };
+    assert!(stop_message(&draft, now).contains("never approved"));
+}
+
+// ------------------------------------------------------ lifecycle (I5)
+
+#[tokio::test]
+async fn resume_refuses_while_an_agent_group_still_runs() {
+    use std::os::unix::process::CommandExt;
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    // A supervisor killed with SIGKILL left its agent running.
+    let mut orphan = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let logs = worktree_of(&t).with_file_name("transcripts");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("round-1-seq-0.log.pgid"), orphan.id().to_string()).unwrap();
+    let err = prepare_resume(&env.store, &t.id, now + Duration::seconds(120)).await;
+    let _ = orphan.kill();
+    let _ = orphan.wait();
+    let err = err.unwrap_err();
+    assert!(err.to_string().contains("still running"), "{err}");
+    let resumed = prepare_resume(&env.store, &t.id, now + Duration::seconds(120)).await;
+    assert!(resumed.is_ok(), "{resumed:?}");
 }

@@ -145,6 +145,21 @@ pub async fn create(
     opts: CreateOpts,
     now: DateTime<Utc>,
 ) -> Result<TaskRecord> {
+    create_until(store, runner, opts, now, std::future::pending()).await
+}
+
+/// [`create`], ending early when `cancel` resolves (Ctrl-C, SIGTERM,
+/// SIGHUP): drafting is dropped, which kills the drafting agent's process
+/// group (the runner's drop guard), and the task takes the failed-create
+/// path: `Aborted` with an "interrupted while drafting" detail, its worktree
+/// and branch removed.
+pub async fn create_until(
+    store: &dyn TaskStore,
+    runner: &RoleRunner,
+    opts: CreateOpts,
+    now: DateTime<Utc>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<TaskRecord> {
     let (deadline, for_budget) = match opts.budget {
         Budget::For(d) => (now + d, Some(d)),
         Budget::Until(at) if at > now => (at, None),
@@ -201,7 +216,11 @@ pub async fn create(
         source_branch,
     };
     store.create_task(&task).await?;
-    match build(store, runner, &task, &workflow, top.clone(), for_budget).await {
+    let built = tokio::select! {
+        built = build(store, runner, &task, &workflow, top.clone(), for_budget) => built,
+        _ = cancel => Err(anyhow::anyhow!("interrupted while drafting")),
+    };
+    match built {
         Ok(ready) => Ok(ready),
         Err(e) => {
             cleanup(store, &task, top, &format!("create failed: {e:#}")).await;

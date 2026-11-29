@@ -40,6 +40,8 @@ use isolation::Baseline;
 
 /// How often a running supervisor writes the task heartbeat.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
+/// How often a running build checks for `ohara task stop`.
+const STOP_POLL: Duration = Duration::from_secs(5);
 
 /// Phases of the phase-1 supervisor (the spec §13 subset; later phases
 /// extend this additively).
@@ -98,6 +100,9 @@ struct Run {
     mcp_config: Option<PathBuf>,
     /// Current build round (>= 1; round 0 is contract drafting).
     round: u32,
+    /// Highest round number used before this run started; new rounds go
+    /// past it.
+    used: u32,
     /// Last guarded, committed checkpoint (or the task's base commit).
     checkpoint: String,
     /// The ref `HEAD` must be attached to (the task branch), or `None` when
@@ -118,7 +123,7 @@ struct Run {
 
 impl Run {
     fn next_round(&mut self) {
-        self.round += 1;
+        self.round = self.round.max(self.used) + 1;
         self.builder = None;
         self.tree = None;
         self.baseline = None;
@@ -131,6 +136,7 @@ pub struct Supervisor {
     runner: RoleRunner,
     git: Git,
     heartbeat_every: Duration,
+    stop_poll: Duration,
     outward: Arc<dyn Outward>,
     diff_budget: u32,
 }
@@ -188,6 +194,7 @@ impl Supervisor {
             runner,
             git,
             heartbeat_every: HEARTBEAT_EVERY,
+            stop_poll: STOP_POLL,
             outward: Arc::new(SystemOutward),
             diff_budget: 0,
         }
@@ -203,6 +210,13 @@ impl Supervisor {
     /// `diff_budget_lines`); 0, the default, means one increment per run.
     pub fn with_diff_budget(mut self, lines: u32) -> Self {
         self.diff_budget = lines;
+        self
+    }
+
+    /// How often a running build checks whether the task was stopped
+    /// (default 5 s).
+    pub fn with_stop_poll(mut self, every: Duration) -> Self {
+        self.stop_poll = every;
         self
     }
 
@@ -224,12 +238,17 @@ impl Supervisor {
         if task.state != TaskState::Running {
             return Ok(task.state);
         }
-        let hash = task
-            .contract_hash
-            .ok_or_else(|| Error::Contract(format!("task {id} has no frozen contract")))?;
-        let (git, tid) = (self.git.clone(), *id);
-        let contract = match blocking(move || load_frozen(&git, &tid, &hash)).await {
-            Ok((c, _)) => c,
+        let frozen = match task.contract_hash {
+            Some(hash) => {
+                let (git, tid) = (self.git.clone(), *id);
+                blocking(move || load_frozen(&git, &tid, &hash).map(|(c, _)| (c, hash))).await
+            }
+            None => Err(Error::Contract(format!(
+                "task {id} has no frozen contract (never approved)"
+            ))),
+        };
+        let (contract, hash) = match frozen {
+            Ok(frozen) => frozen,
             Err(e @ Error::Contract(_)) => {
                 // A missing or altered frozen contract: never run agents.
                 tracing::warn!(task = %id, error = %e, "frozen contract unusable; aborting");
@@ -248,7 +267,12 @@ impl Supervisor {
             .ok_or_else(|| Error::Config("task worktree has no parent directory".into()))?
             .to_path_buf();
         let heartbeat = Heartbeat::start(self.store.clone(), *id, self.heartbeat_every);
-        let (round, checkpoint, head) = self.prepare(&task, &task_dir).await?;
+        let start = self.prepare(&task, &task_dir).await?;
+        let first = match start.recheck {
+            Some(_) => Phase::CheckContract,
+            None => Phase::Build,
+        };
+        let (round, checkpoint) = (start.round, start.checkpoint);
         let mut run = Run {
             id: *id,
             clock: Clock::new(&task, &contract),
@@ -257,16 +281,17 @@ impl Supervisor {
             mcp_config: Some(mcp_config_for(id, &task_dir)?),
             task_dir,
             round,
+            used: start.used,
             checkpoint,
-            head,
+            head: start.head,
             last_check: None,
-            builder: None,
+            builder: start.recheck,
             tree: None,
             failed_builds: 0,
             baseline: None,
         };
         tracing::info!(task = %id, round, checkpoint = %run.checkpoint, "supervisor starting");
-        let end = self.drive(&mut run).await?;
+        let end = self.drive(&mut run, first).await?;
         let state = self.hand_back(&run, end).await?;
         // No supervisor runs the task any more: `resume` may start at once.
         heartbeat.stop().await;
@@ -276,8 +301,8 @@ impl Supervisor {
 
     /// The round loop. Stop and the clock are checked before every phase but
     /// `HandBack`, so a satisfied contract is never turned into a timeout.
-    async fn drive(&self, run: &mut Run) -> Result<End> {
-        let mut phase = Phase::Build;
+    async fn drive(&self, run: &mut Run, first: Phase) -> Result<End> {
+        let mut phase = first;
         loop {
             if phase == Phase::HandBack {
                 return Ok(End::Succeeded);
