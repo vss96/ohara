@@ -169,8 +169,14 @@ hands back. Everything it writes lands under `$OHARA_HOME/tasks/<ID>/`:
 - `review.html`: a self-contained page (inline CSS and JS, no network
   access, light and dark themes) showing the same records. Open it in a
   browser; it is read-only.
-- `last-check.json`: the newest contract check, saved at every check; the
-  summary and page are built from it.
+- `last-check.json`: the newest contract check, saved at every check with
+  the round and checkpoint commit it ran on. The summary and page use it
+  only when it covers the final checkpoint; otherwise they say "no check
+  result for the final checkpoint". Like `round-baseline.json`, the file is
+  trusted only under phase 1's no-sandbox model: an agent running as you
+  could rewrite it.
+- `deliveries.json`: what was published (branches, PR URLs), so `ohara task
+  review` can regenerate the reports.
 
 Nothing leaves your machine unless the task was created with `--push`. Then
 hand-back pushes each increment branch to `origin` and opens a draft PR
@@ -181,11 +187,16 @@ remaining commands are left in `handback.txt`.
 
 PR text is built by the harness, not by agents: the title is
 `ohara: <outcome first line> (part n/N)` and the body is the increment's
-rounds and diff size followed by `summary.md`. No agent commit message is
-used (no `--fill`). Decision questions and choices in the summary are
-agent-proposed (validated and size-capped by the supervisor); they are
-flattened to one line, markdown-escaped and truncated, and `@` mentions are
-defused.
+rounds and diff size followed by `summary.md`, cut to about 50 KB with a
+pointer to the full `summary.md`. No agent commit message is used (no
+`--fill`). Decision questions and choices in the summary are agent-proposed
+(validated and size-capped by the supervisor); they are flattened to one
+line, markdown-escaped and truncated, `@` mentions are defused, URLs
+(`://`) and `GH-<n>` references are broken with an invisible character, and
+a closing keyword (`fixes`, `closes`, `resolves` and their forms) directly
+before a reference is broken too, so merging the PR cannot close or link an
+issue an agent named. The time line in the summary is measured from the
+first build step (approval time is not recorded).
 
 ## Review
 
@@ -212,4 +223,9 @@ With `--json` the verdicts are applied without prompting. The file is a list:
 `verdict` is `upheld` or `overturned`; `note` is optional. The whole file is
 validated first and nothing is written if an id is not a settled decision of
 the task, an id repeats, a verdict is unknown or there is an unknown field.
-Verdicts show in `review.html` and `summary.md` the next time hand-back runs.
+`review` only works on a task that has finished (succeeded, timed out,
+aborted or stopped). Verdicts are written to the task log, and `summary.md`
+and `review.html` are regenerated afterwards so they show them (rubrics are
+read from the frozen contract; the check and deliveries are the ones
+hand-back saved). Agent text shown at the prompt has control characters
+stripped.

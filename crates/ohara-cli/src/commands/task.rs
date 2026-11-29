@@ -321,6 +321,10 @@ pub async fn run(args: Args) -> Result<()> {
                 }
             };
             println!("{n} verdict(s) recorded");
+            if n > 0 {
+                review::regenerate_reports(&*store, &id).await?;
+                println!("summary.md and review.html updated");
+            }
             Ok(())
         }
         Some(TaskCmd::Show { id, json }) => {

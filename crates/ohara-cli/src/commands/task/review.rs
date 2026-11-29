@@ -21,7 +21,7 @@ use std::io::Write;
 
 use anyhow::{bail, Context, Result};
 use ohara_core::task::decision::{DecisionId, DecisionRecord, DecisionState, Verdict};
-use ohara_core::task::{TaskId, TaskStore};
+use ohara_core::task::{TaskId, TaskRecord, TaskState, TaskStore};
 use ohara_harness::handback::summary::trail;
 use serde::Deserialize;
 
@@ -44,8 +44,17 @@ fn clip_note(note: Option<String>) -> Option<String> {
 }
 
 async fn settled(store: &dyn TaskStore, id: &TaskId) -> Result<Vec<DecisionRecord>> {
-    if store.get_task(id).await?.is_none() {
+    let Some(task) = store.get_task(id).await? else {
         bail!("no task {id}");
+    };
+    if !matches!(
+        task.state,
+        TaskState::Succeeded | TaskState::TimedOut | TaskState::Aborted | TaskState::Stopped
+    ) {
+        bail!(
+            "task {id} has not finished (state {}); review it after it hands back",
+            task.state.as_str()
+        );
     }
     Ok(store
         .list_decisions(id)
@@ -57,14 +66,22 @@ async fn settled(store: &dyn TaskStore, id: &TaskId) -> Result<Vec<DecisionRecor
 
 async fn rule(
     store: &dyn TaskStore,
-    mut d: DecisionRecord,
+    d: &DecisionRecord,
     verdict: Verdict,
     note: Option<String>,
 ) -> Result<()> {
-    d.human_verdict = Some(verdict);
-    d.verdict_note = clip_note(note);
-    store.put_decision(&d).await?;
+    store.set_verdict(&d.id, verdict, clip_note(note)).await?;
     Ok(())
+}
+
+/// One line of agent text safe to print to a terminal: control characters
+/// (including ESC, so no escape or OSC sequences) become spaces.
+fn plain(s: &str) -> String {
+    let spaced: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Apply the verdicts in `json` to the task's settled decisions; returns how
@@ -88,7 +105,7 @@ pub async fn apply_json(store: &dyn TaskStore, id: &TaskId, json: &str) -> Resul
     }
     let n = work.len();
     for (d, verdict, note) in work {
-        rule(store, d, verdict, note).await?;
+        rule(store, &d, verdict, note).await?;
     }
     Ok(n)
 }
@@ -97,14 +114,15 @@ fn show(d: &DecisionRecord, out: &mut dyn Write) -> Result<()> {
     writeln!(
         out,
         "\n[{:?} cost if wrong] {}",
-        d.cost_if_wrong, d.question
+        d.cost_if_wrong,
+        plain(&d.question)
     )?;
-    writeln!(out, "  chose:   {}", d.chosen)?;
+    writeln!(out, "  chose:   {}", plain(&d.chosen))?;
     if let Some(r) = &d.runner_up {
-        writeln!(out, "  instead: {r}")?;
+        writeln!(out, "  instead: {}", plain(r))?;
     }
     for a in &d.assumptions {
-        writeln!(out, "  assumes: {}", a.text)?;
+        writeln!(out, "  assumes: {}", plain(&a.text))?;
     }
     if let Some(v) = d.human_verdict {
         writeln!(out, "  current verdict: {v:?}")?;
@@ -140,13 +158,35 @@ pub async fn review_interactive(
             _ => continue,
         };
         let note = ask("note (optional):")?;
-        rule(store, d.clone(), verdict, Some(note)).await?;
+        rule(store, d, verdict, Some(note)).await?;
         written += 1;
     }
     Ok(written)
 }
 
-/// Rebuild `summary.md` and `review.html` so they show the verdicts.
-pub async fn regenerate_reports(_store: &dyn TaskStore, _id: &TaskId) -> Result<()> {
+/// Rebuild `summary.md` and `review.html` so they show the verdicts. The
+/// check and deliveries are the ones hand-back saved; rubrics come from the
+/// frozen contract (left empty, with a warning, if it cannot be loaded).
+pub async fn regenerate_reports(store: &dyn TaskStore, id: &TaskId) -> Result<()> {
+    let Some(task) = store.get_task(id).await? else {
+        bail!("no task {id}");
+    };
+    let steps = store.list_steps(id).await?;
+    let decisions = store.list_decisions(id).await?;
+    let rubrics = rubrics_of(&task).await;
+    let dir = super::task_dir(id)?;
+    ohara_harness::handback::reports::regenerate_reports(
+        &dir, &task, &steps, &decisions, &rubrics,
+    )?;
     Ok(())
+}
+
+async fn rubrics_of(task: &TaskRecord) -> Vec<ohara_harness::contract::Rubric> {
+    match super::approve::load_frozen_contract(task).await {
+        Ok(contract) => contract.rubrics,
+        Err(e) => {
+            tracing::warn!(task = %task.id, error = %e, "rubrics unavailable; the summary omits them");
+            Vec::new()
+        }
+    }
 }

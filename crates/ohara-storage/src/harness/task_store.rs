@@ -357,7 +357,15 @@ impl TaskStore for SqliteTaskStore {
         verdict: Verdict,
         note: Option<String>,
     ) -> Result<()> {
-        let _ = (id, verdict, note);
-        Ok(())
+        let id = id.0.to_string();
+        let verdict = enum_str(&verdict).map_err(|e| OhraError::Storage(e.to_string()))?;
+        self.write(move |tx| {
+            let n = tx.execute(
+                "UPDATE decision SET human_verdict=?2, verdict_note=?3 WHERE id=?1",
+                params![id, verdict, note],
+            )?;
+            expect_one(n, "decision")
+        })
+        .await
     }
 }
