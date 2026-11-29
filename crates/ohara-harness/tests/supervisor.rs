@@ -13,7 +13,7 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ohara_core::task::decision::{
-    CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence,
+    Assumption, CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence,
 };
 use ohara_core::task::{
     CostCents, Deadline, Outcome, Role, RuntimeName, StateChange, StepRecord, StepState, TaskId,
@@ -71,6 +71,16 @@ impl MemStore {
     /// Propose a decision for the task's current round, as `propose_decision`
     /// would.
     fn propose(&self, id: &TaskId, question: &str) -> DecisionId {
+        self.propose_checked(id, question, None)
+    }
+
+    /// Like [`Self::propose`], with one assumption carrying a check argv.
+    fn propose_checked(
+        &self,
+        id: &TaskId,
+        question: &str,
+        check: Option<Vec<String>>,
+    ) -> DecisionId {
         let round = self.task(id).round;
         let d = DecisionRecord {
             id: DecisionId::new(),
@@ -81,7 +91,14 @@ impl MemStore {
             options: vec!["a".into(), "b".into()],
             chosen: "a".into(),
             runner_up: Some("b".into()),
-            assumptions: vec![],
+            assumptions: check
+                .map(|check| {
+                    vec![Assumption {
+                        text: "holds".into(),
+                        check: Some(check),
+                    }]
+                })
+                .unwrap_or_default(),
             cost_if_wrong: CostIfWrong::Low,
             checkpoint_sha: None,
             evidence: Evidence {
@@ -821,6 +838,47 @@ async fn git_metadata_change_discards_round() {
     assert_eq!(std::fs::read(&exclude).ok(), before, "exclude restored");
     assert_eq!(fx.subjects(), vec!["ohara: round 2", "init"]);
     assert!(!fx.worktree.join("sneaky.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn assumption_check_git_tampering_is_undone() {
+    let fx = setup(done_check(), far(), None).await;
+    let exclude = common_dir(&fx.worktree).join("info").join("exclude");
+    let config = common_dir(&fx.worktree).join("config");
+    let (exclude_before, config_before) =
+        (std::fs::read(&exclude).ok(), std::fs::read(&config).ok());
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let check = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "d=$(git rev-parse --path-format=absolute --git-common-dir) && \
+         mkdir -p \"$d/info\" && echo planted.txt >> \"$d/info/exclude\" && \
+         git config filter.evil.clean cat && touch planted.txt"
+            .to_string(),
+    ];
+    let proposed = Arc::new(Mutex::new(None));
+    let slot = proposed.clone();
+    // Round 1 fails the contract (no done.txt) so a second round follows and
+    // takes a fresh baseline after the assumption check has run.
+    let rt = Scripted::new(move |n, req| {
+        match n {
+            0 => {
+                *slot.lock().unwrap() =
+                    Some(store.propose_checked(&id, "plant?", Some(check.clone())));
+            }
+            _ => write(&req, "done.txt", "x\n"),
+        }
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(rt.calls().len(), 2);
+    let d = fx.store.decision(proposed.lock().unwrap().unwrap());
+    assert_eq!(d.state, DecisionState::Settled, "the check ran and passed");
+    assert_eq!(std::fs::read(&exclude).ok(), exclude_before, "exclude");
+    assert_eq!(std::fs::read(&config).ok(), config_before, "config");
+    assert!(!fx.worktree.join("planted.txt").exists(), "ignored file");
 }
 
 #[tokio::test(flavor = "multi_thread")]
