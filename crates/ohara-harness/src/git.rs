@@ -283,6 +283,21 @@ mod tests {
     }
 
     #[test]
+    fn status_lists_untracked_files_despite_user_config() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        git.commit_all("first").unwrap();
+        git.run(&["config", "status.showUntrackedFiles", "no"])
+            .unwrap();
+        std::fs::write(dir.path().join("new.txt"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/inner.txt"), "x").unwrap();
+        let status = git.status_porcelain().unwrap();
+        assert!(status.contains("new.txt"), "{status}");
+        assert!(status.contains("sub/inner.txt"), "{status}");
+    }
+
+    #[test]
     fn commit_all_head_diff_reset_and_worktree() {
         let (dir, git) = repo();
         std::fs::write(dir.path().join("a.txt"), "1").unwrap();

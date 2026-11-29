@@ -250,4 +250,18 @@ mod tests {
         let zero = Workflow::parse("x", "description = \"d\"\ndefault_budget_minutes = 0\n");
         assert!(zero.is_err());
     }
+
+    #[test]
+    fn typos_in_nested_tables_are_errors() {
+        let head = "description = \"d\"\ndefault_budget_minutes = 5\n";
+        let bad = [
+            "[contract]\nprotected_path = [\"ci/\"]\n",
+            "[[contract.script]]\nname = \"t\"\nrun = [\"x\"]\nkind = \"test\"\nrequired_test = [\"a\"]\n",
+            "[[contract.rubric]]\nid = \"r\"\ncriterion = \"c\"\npass_mark = 1\nscale_max = 2\npass_marks = 3\n",
+        ];
+        for tail in bad {
+            let err = Workflow::parse("x", &format!("{head}{tail}")).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{tail}: {err}");
+        }
+    }
 }
