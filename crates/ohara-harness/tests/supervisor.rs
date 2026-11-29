@@ -1321,3 +1321,42 @@ async fn stop_during_a_long_build_is_seen_within_seconds() {
     assert!(!fx.worktree.join("done.txt").exists(), "round discarded");
     assert_eq!(fx.subjects(), vec!["init"]);
 }
+
+// ------------------------------------- failed-over proposals (I8)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_over_attempts_proposals_are_rejected_not_settled() {
+    let fx = setup(done_check(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let ids = Arc::new(Mutex::new(Vec::new()));
+    let (s1, i1) = (store.clone(), ids.clone());
+    let primary = Scripted::named("primary", move |_, _| {
+        i1.lock().unwrap().push(s1.propose(&id, "primary's idea?"));
+        Box::pin(async {
+            tokio::time::sleep(StdDuration::from_millis(20)).await;
+            crashed()
+        })
+    });
+    let (s2, i2) = (store.clone(), ids.clone());
+    let backup = Scripted::named("backup", move |_, req| {
+        i2.lock().unwrap().push(s2.propose(&id, "backup's idea?"));
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let sup = Supervisor::new(
+        fx.store.clone() as Arc<dyn TaskStore>,
+        failover_runner(primary, backup),
+        fx.git(),
+    );
+    let state = sup.run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    let ids = ids.lock().unwrap().clone();
+    let failed = fx.store.decision(ids[0]);
+    assert_eq!(failed.state, DecisionState::Rejected);
+    assert_eq!(
+        failed.rejected_reason.as_deref(),
+        Some("attempt failed over")
+    );
+    assert_eq!(fx.store.decision(ids[1]).state, DecisionState::Settled);
+}
