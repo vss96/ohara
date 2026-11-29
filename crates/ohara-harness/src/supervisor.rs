@@ -302,7 +302,7 @@ impl Supervisor {
             builder: start.recheck,
             tree: None,
             failed_builds: 0,
-            baseline: None,
+            baseline: start.baseline,
         };
         tracing::info!(task = %id, round, checkpoint = %run.checkpoint, "supervisor starting");
         let end = self.drive(&mut run, first).await?;

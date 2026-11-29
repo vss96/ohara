@@ -35,6 +35,8 @@ pub(super) struct Start {
     /// the run re-enters at `CheckContract` for it, so its proposals settle
     /// against the checkpoint that was kept.
     pub(super) recheck: Option<StepRecord>,
+    /// With `recheck`: the round baseline taken (and saved) after the unwind.
+    pub(super) baseline: Option<Baseline>,
 }
 
 impl Supervisor {
@@ -47,7 +49,7 @@ impl Supervisor {
     ///    ignored files removed).
     /// 3. If the newest checkpoint's round still has `Proposed` decisions
     ///    (a crash between Commit and the check), the run re-enters at
-    ///    `CheckContract` for that round. Otherwise the next round is one
+    ///    `CheckContract` for that round, under a fresh round baseline. Otherwise the next round is one
     ///    past every round already used (round 0 is drafting), so an
     ///    interrupted round is never re-run under its number. Other
     ///    unsettled proposals are rejected.
@@ -89,7 +91,8 @@ impl Supervisor {
             checkpoint.clone(),
             task_dir.join(BASELINE_FILE),
         );
-        let head = blocking(move || {
+        let rechecking = recheck.is_some();
+        let (head, baseline) = blocking(move || {
             let head = git.resolve(&branch).map(|_| branch);
             unwind(
                 &git,
@@ -97,7 +100,18 @@ impl Supervisor {
                 head.as_deref(),
                 &sha,
             )?;
-            Ok(head)
+            // A recheck runs builder-authored scripts with no build before
+            // it: give it the round baseline a build would have taken, so
+            // what the scripts plant is undone like any round's.
+            let baseline = match rechecking {
+                true => {
+                    let b = Baseline::take(&git)?;
+                    b.save(&saved)?;
+                    Some(b)
+                }
+                false => None,
+            };
+            Ok((head, baseline))
         })
         .await?;
         Ok(Start {
@@ -106,6 +120,7 @@ impl Supervisor {
             checkpoint,
             head,
             recheck,
+            baseline,
         })
     }
 }
