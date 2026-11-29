@@ -693,6 +693,30 @@ scale_max = 10
     }
 
     #[tokio::test]
+    async fn drafting_branch_switch_at_same_sha_is_detected_and_undone() {
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let before = crate::git::Git::new(cwd.path()).head_ref().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            let g = crate::git::Git::new(&req.cwd);
+            g.run(&["switch", "-q", "-c", "elsewhere"]).unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        let after = crate::git::Git::new(cwd.path()).head_ref().unwrap();
+        assert_eq!(after, before, "HEAD is back on the task branch");
+        let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
+        assert!(detail.contains("modified"), "{detail}");
+    }
+
+    #[tokio::test]
     async fn drafting_skip_worktree_edit_is_discarded() {
         let cwd = repo(&[("Cargo.toml", ""), ("a.txt", "orig")]);
         let task_dir = tempfile::tempdir().unwrap();

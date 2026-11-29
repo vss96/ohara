@@ -1157,3 +1157,53 @@ async fn resume_unwinds_an_interrupted_round() {
     );
     assert!(!fx.worktree.join("junk.log").exists());
 }
+
+// ------------------------------------------------- git ownership (I1)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_commits_never_enter_checkpoint_history() {
+    let fx = setup(done_check(), far(), None).await;
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "secret.txt", "hunter2\n");
+        sh(&req.cwd, &["add", "-A"]);
+        sh(&req.cwd, &["commit", "-q", "-m", "agent: add secret"]);
+        std::fs::remove_file(req.cwd.join("secret.txt")).unwrap();
+        write(&req, "done.txt", "x\n");
+        sh(&req.cwd, &["add", "-A"]);
+        sh(&req.cwd, &["commit", "-q", "-m", "agent: remove secret"]);
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(fx.subjects(), vec!["ohara: round 1", "init"]);
+    let history = fx.git().run(&["log", "-p", "HEAD"]).unwrap();
+    assert!(!history.contains("hunter2"), "unguarded content in history");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_branch_switch_never_moves_a_user_branch() {
+    let fx = setup(done_check(), far(), None).await;
+    let repo = fx.task.repo_root.clone();
+    sh(&repo, &["branch", "user-feature"]);
+    let before = Git::new(&repo).resolve("user-feature").unwrap();
+    let rt = Scripted::new(move |n, req| {
+        if n == 0 {
+            sh(&req.cwd, &["switch", "-q", "user-feature"]);
+        }
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(
+        Git::new(&repo).resolve("user-feature").unwrap(),
+        before,
+        "the user's branch is untouched"
+    );
+    assert_eq!(rt.calls().len(), 2, "the switched round is discarded");
+    let summary = fx.store.steps_of(1)[0].summary.clone().unwrap_or_default();
+    assert!(summary.contains("HEAD"), "{summary}");
+    assert_eq!(fx.subjects(), vec!["ohara: round 2", "init"]);
+}

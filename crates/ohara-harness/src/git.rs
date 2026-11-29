@@ -136,6 +136,18 @@ impl Git {
         Ok(self.run(&["rev-parse", "HEAD"])?.trim().to_string())
     }
 
+    /// The ref `HEAD` is attached to (`refs/heads/<branch>`), or `None` when
+    /// it is detached. Read from the `HEAD` file itself, so an unborn branch
+    /// still names its ref.
+    pub fn head_ref(&self) -> Result<Option<String>> {
+        let path = self.run(&["rev-parse", "--path-format=absolute", "--git-path", "HEAD"])?;
+        let text = std::fs::read_to_string(path.trim())?;
+        Ok(text
+            .trim()
+            .strip_prefix("ref:")
+            .map(|r| r.trim().to_string()))
+    }
+
     /// `git reset --hard <sha>`.
     pub fn reset_hard(&self, sha: &str) -> Result<()> {
         self.ensure_own_toplevel()?;
