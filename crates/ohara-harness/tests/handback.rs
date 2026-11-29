@@ -48,16 +48,36 @@ fn task(id: TaskId, push: bool) -> TaskRecord {
     }
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<String>>);
+struct Recorder {
+    calls: Mutex<Vec<String>>,
+    reply: String,
+    fail_on: Option<&'static str>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self {
+            calls: Mutex::default(),
+            reply: "https://github.com/x/y/pull/1\n".into(),
+            fail_on: None,
+        }
+    }
+}
+
+impl Recorder {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
 
 impl Outward for Recorder {
     fn run(&self, program: &str, args: &[String], _cwd: &Path) -> Result<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("{program} {}", args.join(" ")));
-        Ok("https://github.com/x/y/pull/1\n".into())
+        let line = format!("{program} {}", args.join(" "));
+        self.calls.lock().unwrap().push(line.clone());
+        if self.fail_on.is_some_and(|f| line.contains(f)) {
+            return Err(ohara_harness::Error::Runtime("boom".into()));
+        }
+        Ok(self.reply.clone())
     }
 }
 
@@ -121,10 +141,7 @@ fn local_only_creates_branches_no_push() {
     let id = TaskId::new();
     let rec = Recorder::default();
     let got = publish(&git, &task(id, true), &incs, PrMode::LocalOnly, &rec).unwrap();
-    assert!(
-        rec.0.lock().unwrap().is_empty(),
-        "nothing leaves the machine"
-    );
+    assert!(rec.calls().is_empty(), "nothing leaves the machine");
     let low = id.to_string().to_lowercase();
     assert_eq!(got.len(), 3);
     for (i, d) in got.iter().enumerate() {
@@ -143,7 +160,7 @@ fn local_only_creates_branches_no_push() {
     // Draft without --push at creation is still local only.
     let rec = Recorder::default();
     publish(&git, &task(id, false), &incs, PrMode::Draft, &rec).unwrap();
-    assert!(rec.0.lock().unwrap().is_empty());
+    assert!(rec.calls().is_empty());
 }
 
 #[test]
@@ -165,7 +182,7 @@ fn each_increment_stacks_on_previous() {
         ])
         .unwrap();
     }
-    let calls = rec.0.lock().unwrap().clone();
+    let calls = rec.calls();
     let b = |n: u32| format!("ohara/{low}/{n}");
     assert_eq!(calls.len(), 6, "{calls:?}");
     assert!(
@@ -218,4 +235,118 @@ fn working_branch_makes_way_for_increment_branches() {
         rounds[2].1,
         "worktree stays at the checkpoint"
     );
+}
+
+fn github_task() -> (tempfile::TempDir, Git, Vec<Increment>, TaskId) {
+    let (d, git, base, rounds) = three_rounds();
+    git.run(&["remote", "add", "origin", "https://github.com/x/y.git"])
+        .unwrap();
+    let incs = stack(&git, &base, &rounds);
+    (d, git, incs, TaskId::new())
+}
+
+#[test]
+fn draft_pr_text_is_built_by_the_harness() {
+    let (_d, git, incs, id) = github_task();
+    let rec = Recorder::default();
+    publish(&git, &task(id, true), &incs, PrMode::Draft, &rec).unwrap();
+    let calls = rec.calls();
+    assert!(calls.iter().all(|c| !c.contains("--fill")), "{calls:?}");
+    let gh = &calls[1];
+    assert!(gh.contains("--title ohara: o (part 1/3)"), "{gh}");
+    assert!(gh.contains("--body o\n"), "{gh}");
+    assert!(gh.contains("Rounds: 1"), "{gh}");
+    assert!(gh.contains("Diff: 60 lines"), "{gh}");
+    assert!(gh.contains("handback.txt"), "{gh}");
+    assert!(
+        calls[5].contains("Over the diff budget: yes"),
+        "{}",
+        calls[5]
+    );
+}
+
+#[test]
+fn only_real_github_remotes_are_published_to() {
+    for (url, expect_calls) in [
+        ("https://evil-github.com/x/y.git", false),
+        ("https://github.com.evil/x/y.git", false),
+        ("https://github.com@evil.com/x/y.git", false),
+        ("git@github.com:x/y.git", true),
+        ("ssh://git@github.com/x/y.git", true),
+    ] {
+        let (_d, git, base, rounds) = three_rounds();
+        git.run(&["remote", "add", "origin", url]).unwrap();
+        let incs = stack(&git, &base, &rounds);
+        let rec = Recorder::default();
+        publish(&git, &task(TaskId::new(), true), &incs, PrMode::Draft, &rec).unwrap();
+        assert_eq!(!rec.calls().is_empty(), expect_calls, "{url}");
+    }
+}
+
+#[test]
+fn failing_push_keeps_commands_and_is_not_an_error() {
+    let (_d, git, incs, id) = github_task();
+    let rec = Recorder {
+        fail_on: Some("push"),
+        ..Recorder::default()
+    };
+    let got = publish(&git, &task(id, true), &incs, PrMode::Draft, &rec).unwrap();
+    assert_eq!(rec.calls().len(), 1, "stops after the first failure");
+    assert!(got
+        .iter()
+        .all(|d| d.pr_url.is_none() && d.commands.len() == 2));
+}
+
+#[test]
+fn gh_output_that_is_not_an_https_url_is_not_recorded() {
+    let (_d, git, incs, id) = github_task();
+    let rec = Recorder {
+        reply: "rm -rf /\n".into(),
+        ..Recorder::default()
+    };
+    let got = publish(&git, &task(id, true), &incs, PrMode::Draft, &rec).unwrap();
+    assert!(got
+        .iter()
+        .all(|d| d.pr_url.is_none() && !d.commands.is_empty()));
+}
+
+#[test]
+fn republishing_is_idempotent() {
+    let (_d, git, incs, id) = github_task();
+    let t = task(id, false);
+    let first = publish(&git, &t, &incs, PrMode::LocalOnly, &Recorder::default()).unwrap();
+    let second = publish(&git, &t, &incs, PrMode::LocalOnly, &Recorder::default()).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(git.resolve(&first[2].branch).unwrap(), incs[2].to);
+}
+
+#[test]
+fn working_branch_elsewhere_falls_back_to_flat_names() {
+    let (dir, git, base, rounds) = three_rounds();
+    let id = TaskId::new();
+    let low = id.to_string().to_lowercase();
+    let wt = dir.path().join("wt");
+    // The working branch is NOT at the last increment.
+    git.worktree_add(&wt, &format!("ohara/{low}"), &rounds[0].1)
+        .unwrap();
+    let wgit = Git::new(&wt);
+    let incs = stack(&wgit, &base, &rounds);
+    let rec = Recorder::default();
+    let got = publish(&wgit, &task(id, true), &incs, PrMode::LocalOnly, &rec).unwrap();
+    assert_eq!(got.len(), 3, "work is never withheld");
+    for (i, d) in got.iter().enumerate() {
+        assert_eq!(d.branch, format!("ohara/{low}-{}", i + 1));
+        assert_eq!(git.resolve(&d.branch).unwrap(), incs[i].to);
+        assert!(d
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("not at the last checkpoint"));
+    }
+    assert_eq!(
+        git.resolve(&format!("ohara/{low}")).unwrap(),
+        rounds[0].1,
+        "kept"
+    );
+    assert!(rec.calls().is_empty());
 }

@@ -569,7 +569,7 @@ async fn list_shows_interrupted_for_stale_heartbeat() {
     let tasks = env.store.list_tasks().await.unwrap();
     let listing = render_list(&tasks, now);
     assert!(listing.contains("interrupted"), "{listing}");
-    assert!(render_task(&tasks[0], now).contains("interrupted"));
+    assert!(render_task(&tasks[0], now, true, &[]).contains("interrupted"));
     let fresh = render_list(&tasks, now - Duration::seconds(100));
     assert!(fresh.contains("running") && !fresh.contains("interrupted"));
 }
@@ -966,4 +966,51 @@ async fn stop_during_drafting_is_kept() {
     let tasks = env.store.list_tasks().await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].state, TaskState::Stopped);
+}
+
+#[test]
+fn show_lists_increment_branches_when_the_working_branch_is_gone() {
+    let t = task_for_view();
+    let incs = vec![format!("{}/1", t.branch), format!("{}/2", t.branch)];
+    let gone = render_task(&t, Utc::now(), false, &incs);
+    assert!(
+        !gone.contains(&format!("branch:    {}\n", t.branch)),
+        "{gone}"
+    );
+    assert!(
+        gone.contains(&format!("increments: {}, {}", incs[0], incs[1])),
+        "{gone}"
+    );
+    let kept = render_task(&t, Utc::now(), true, &[]);
+    assert!(
+        kept.contains(&format!("branch:    {}\n", t.branch)),
+        "{kept}"
+    );
+    let msg = ohara_cli::commands::task::view::branch_summary(&t, false, &incs);
+    assert!(
+        msg.contains(&incs[1]) && !msg.contains("is at its last checkpoint"),
+        "{msg}"
+    );
+}
+
+fn task_for_view() -> TaskRecord {
+    TaskRecord {
+        id: TaskId::new(),
+        outcome: ohara_core::task::Outcome("o".into()),
+        workflow: "feature".into(),
+        repo_root: "/r".into(),
+        base_sha: "b".into(),
+        branch: "ohara/abc".into(),
+        state: TaskState::Succeeded,
+        deadline: ohara_core::task::Deadline(Utc::now()),
+        cost_ceiling: None,
+        cost_spent: ohara_core::task::CostCents(0),
+        contract_hash: None,
+        heartbeat_at: None,
+        round: 1,
+        created_at: Utc::now(),
+        finished_at: None,
+        detail: None,
+        push: false,
+    }
 }

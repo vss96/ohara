@@ -48,6 +48,8 @@ pub struct Delivery {
     pub pr_url: Option<String>,
     /// Commands for the user to run (empty once they have been run).
     pub commands: Vec<String>,
+    /// Why the usual naming or publishing was not used, if it was not.
+    pub note: Option<String>,
 }
 
 /// Runs the outward-facing commands (`git push`, `gh`).
@@ -156,6 +158,7 @@ pub fn publish(
             branch: branch.clone(),
             pr_url: None,
             commands: cmds.iter().map(render).collect(),
+            note: None,
         };
         if pushing {
             match open_pr(git, outward, &cmds) {

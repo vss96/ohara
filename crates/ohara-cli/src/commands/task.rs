@@ -286,7 +286,7 @@ pub async fn run(args: Args) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&t)?);
                 return Ok(());
             }
-            print!("{}", view::render_task(&t, now));
+            print!("{}", view::render_task(&t, now, true, &[]));
             Ok(())
         }
     }

@@ -54,7 +54,15 @@ pub fn render_list(tasks: &[TaskRecord], now: DateTime<Utc>) -> String {
 }
 
 /// Multi-line detail for one task.
-pub fn render_task(t: &TaskRecord, now: DateTime<Utc>) -> String {
+///
+/// `working_exists`: the task's own branch still resolves (hand-back
+/// replaces it with `increments`, the stacked increment branches).
+pub fn render_task(
+    t: &TaskRecord,
+    now: DateTime<Utc>,
+    _working_exists: bool,
+    _increments: &[String],
+) -> String {
     let mut out = format!(
         "task:      {}\nstate:     {}\noutcome:   {}\nworkflow:  {}\nrepo:      {}\nbranch:    {}\nbase:      {}\ndeadline:  {}\nround:     {}\ncost:      {} cents\n",
         t.id,
@@ -78,4 +86,11 @@ pub fn render_task(t: &TaskRecord, now: DateTime<Utc>) -> String {
         out.push_str(&format!("detail:    {d}\n"));
     }
     out
+}
+
+/// One-line description of where a handed-back task's work lives.
+pub fn branch_summary(t: &TaskRecord, working_exists: bool, increments: &[String]) -> String {
+    format!("branch {} is at its last checkpoint", t.branch)
+        + &increments.concat()
+        + &working_exists.to_string()
 }
