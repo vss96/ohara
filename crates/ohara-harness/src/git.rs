@@ -5,6 +5,7 @@
 //! The API is synchronous so `reset_hard` fits the `Fn() -> Result<()>` reset
 //! closure taken by the role runner.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,6 +18,16 @@ const IDENTITY: [&str; 4] = [
     "user.name=ohara-harness",
     "-c",
     "user.email=ohara-harness@localhost",
+];
+
+/// Applied to every harness git call: repository hooks and fsmonitor are
+/// agent-writable (an unsandboxed builder can plant them), so they must
+/// never run inside the harness's own staging, reset or status calls.
+const SAFE_CONFIG: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
 ];
 
 /// Environment variables that would redirect git away from `cwd`.
@@ -51,13 +62,15 @@ impl Git {
         self.run_with_stdin(args, None)
     }
 
-    /// Run `git <args>` feeding `stdin`, returning stdout.
+    /// Run `git <args>` feeding `stdin`, returning stdout. Hooks and
+    /// fsmonitor are always disabled ([`SAFE_CONFIG`]).
     pub fn run_with_stdin(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
         let mut cmd = Command::new("git");
         for var in REDIRECT_ENV {
             cmd.env_remove(var);
         }
         let mut child = cmd
+            .args(SAFE_CONFIG)
             .args(args)
             .current_dir(&self.cwd)
             .stdin(match stdin {
@@ -138,8 +151,8 @@ impl Git {
     /// returning the new `HEAD`. An empty change set still yields a commit.
     ///
     /// Safe only inside the task's own worktree (refused elsewhere): it sweeps
-    /// up every file in the working directory. Hooks and commit signing are
-    /// disabled: checkpoints are harness commits and must never block on user
+    /// up every file in the working directory. Hooks (as for every call) and
+    /// commit signing are disabled: checkpoints are harness commits and must never block on user
     /// configuration.
     pub fn commit_all(&self, msg: &str) -> Result<String> {
         self.ensure_own_toplevel()?;
@@ -148,8 +161,6 @@ impl Git {
             &[
                 "-c",
                 "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
                 "commit",
                 "--no-verify",
                 "--allow-empty",
@@ -192,6 +203,70 @@ impl Git {
             .map(str::to_string)
             .collect())
     }
+
+    /// Stage everything (`git add -A`) and return the index's tree id,
+    /// without committing. Refused outside the work tree root.
+    pub fn stage_tree(&self) -> Result<String> {
+        self.ensure_own_toplevel()?;
+        self.run(&["add", "-A"])?;
+        Ok(self.run(&["write-tree"])?.trim().to_string())
+    }
+
+    /// The tree a commit points at.
+    pub fn tree_of(&self, commit: &str) -> Result<String> {
+        Ok(self
+            .run(&["rev-parse", &format!("{commit}^{{tree}}")])?
+            .trim()
+            .to_string())
+    }
+
+    /// Git metadata a builder could use to change what later rounds see:
+    /// the common dir's `info/exclude` and `config`, and this worktree's
+    /// `config.worktree`. Paths are absolute; the files may not exist.
+    pub fn metadata_files(&self) -> Result<Vec<PathBuf>> {
+        let dir = |flag: &str| -> Result<PathBuf> {
+            let out = self.run(&["rev-parse", "--path-format=absolute", flag])?;
+            Ok(PathBuf::from(out.trim()))
+        };
+        let common = dir("--git-common-dir")?;
+        let own = dir("--git-dir")?;
+        Ok(vec![
+            common.join("info").join("exclude"),
+            common.join("config"),
+            own.join("config.worktree"),
+        ])
+    }
+
+    /// Ignored untracked paths, with wholly ignored directories collapsed to
+    /// `dir/` (`git ls-files -o -i --exclude-standard --directory`).
+    pub fn ignored_paths(&self) -> Result<BTreeSet<String>> {
+        let out = self.run(&[
+            "ls-files",
+            "-o",
+            "-i",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])?;
+        Ok(out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Tracked files whose changes git would not see: flagged
+    /// `skip-worktree` (`S`) or `assume-unchanged` (lowercase tag) in
+    /// `git ls-files -v`.
+    pub fn hidden_files(&self) -> Result<Vec<String>> {
+        let out = self.run(&["ls-files", "-v", "-z"])?;
+        Ok(out
+            .split('\0')
+            .filter_map(|entry| entry.split_once(' '))
+            .filter(|(tag, _)| *tag == "S" || tag.chars().any(|c| c.is_ascii_lowercase()))
+            .map(|(_, path)| path.to_string())
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -224,6 +299,58 @@ mod tests {
         git.worktree_add(&wt, "ohara/x", &first).unwrap();
         assert!(wt.join("a.txt").exists());
         assert!(git.run(&["bogus-subcommand"]).is_err());
+    }
+
+    #[test]
+    fn stage_tree_matches_commit_and_hidden_files_are_listed() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "2").unwrap();
+        let tree = git.stage_tree().unwrap();
+        let sha = git.commit_all("first").unwrap();
+        assert_eq!(git.tree_of(&sha).unwrap(), tree);
+        assert!(git.hidden_files().unwrap().is_empty());
+        git.run(&["update-index", "--skip-worktree", "a.txt"])
+            .unwrap();
+        git.run(&["update-index", "--assume-unchanged", "b.txt"])
+            .unwrap();
+        assert_eq!(git.hidden_files().unwrap(), vec!["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn harness_git_calls_never_run_repo_hooks() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        let first = git.commit_all("first").unwrap();
+        // Outside the work tree, so `clean` cannot remove the evidence.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let marker = elsewhere.path().join("hook-ran");
+        let hooks = dir.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for name in [
+            "post-index-change",
+            "reference-transaction",
+            "post-checkout",
+        ] {
+            let hook = hooks.join(name);
+            std::fs::write(
+                &hook,
+                format!("#!/bin/sh\necho {name} >> '{}'\n", marker.display()),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.path().join("b.txt"), "2").unwrap();
+        git.stage_tree().unwrap();
+        git.reset_hard(&first).unwrap();
+        git.clean().unwrap();
+        git.status_porcelain().unwrap();
+        assert!(
+            !marker.exists(),
+            "hook ran: {}",
+            std::fs::read_to_string(&marker).unwrap_or_default()
+        );
     }
 
     #[test]

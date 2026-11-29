@@ -212,6 +212,8 @@ pub async fn approve(
         task.cost_ceiling,
         frozen.budget.cost_ceiling_cents.map(CostCents),
     );
+    // One guarded write: it applies only while the task still awaits
+    // approval, so a `stop` during `$EDITOR` or the freeze is never reverted.
     let running = TaskRecord {
         state: TaskState::Running,
         cost_ceiling,
@@ -221,6 +223,16 @@ pub async fn approve(
         detail: note,
         ..task
     };
-    store.update_task(&running).await?;
+    if !store
+        .update_task_if(&running, TaskState::AwaitingApproval)
+        .await?
+    {
+        let state = store
+            .get_task(id)
+            .await?
+            .map(|t| t.state.as_str())
+            .unwrap_or("gone");
+        bail!("task {id} was stopped during approval (it is {state})");
+    }
     Ok(running)
 }

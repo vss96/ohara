@@ -26,7 +26,7 @@ const DRAFT_TIME: chrono::Duration = chrono::Duration::minutes(10);
 
 /// Fill `{{key}}` placeholders in one pass, so substituted text (which can
 /// contain anything, e.g. the user's outcome) is never re-scanned.
-fn render(template: &str, values: &[(&str, &str)]) -> String {
+pub(crate) fn render(template: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
@@ -276,7 +276,13 @@ pub(crate) async fn draft_in(
                 detail: Some(parts.join("; ")),
                 ..task.clone()
             };
-            store.update_task(&record).await?;
+            // Guarded: a `stop` during drafting must not be reverted.
+            if !store.update_task_if(&record, task.state).await? {
+                return Err(Error::Runtime(format!(
+                    "task {} was stopped while drafting",
+                    task.id
+                )));
+            }
             Ok(fallback)
         }
     }
@@ -301,6 +307,35 @@ mod tests {
 
     #[async_trait::async_trait]
     impl TaskStore for MemStore {
+        async fn update_task_if(
+            &self,
+            t: &TaskRecord,
+            _: ohara_core::task::TaskState,
+        ) -> ohara_core::Result<bool> {
+            self.updated.lock().unwrap().push(t.clone());
+            Ok(true)
+        }
+        async fn set_state_if(
+            &self,
+            _: &ohara_core::task::TaskId,
+            _: &[ohara_core::task::TaskState],
+            _: &ohara_core::task::StateChange,
+        ) -> ohara_core::Result<bool> {
+            Ok(true)
+        }
+        async fn add_cost(
+            &self,
+            _: &ohara_core::task::TaskId,
+            _: ohara_core::task::CostCents,
+        ) -> ohara_core::Result<()> {
+            Ok(())
+        }
+        async fn set_round(&self, _: &ohara_core::task::TaskId, _: u32) -> ohara_core::Result<()> {
+            Ok(())
+        }
+        async fn clear_heartbeat(&self, _: &ohara_core::task::TaskId) -> ohara_core::Result<()> {
+            Ok(())
+        }
         async fn create_task(&self, _t: &TaskRecord) -> CoreResult<()> {
             Ok(())
         }

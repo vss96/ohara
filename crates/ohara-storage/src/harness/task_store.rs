@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool_sqlite::Pool;
 use ohara_core::task::decision::DecisionRecord;
-use ohara_core::task::{StepRecord, TaskId, TaskRecord, TaskStore};
+use ohara_core::task::{
+    CostCents, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
+};
 use ohara_core::{OhraError, Result};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::path::Path;
@@ -243,6 +245,106 @@ impl TaskStore for SqliteTaskStore {
             let mut stmt = c.prepare(&sql)?;
             let rows = stmt.query_map([id], decision_from_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+    async fn set_state_if(
+        &self,
+        id: &TaskId,
+        expected: &[TaskState],
+        change: &StateChange,
+    ) -> Result<bool> {
+        if expected.is_empty() {
+            return Ok(false);
+        }
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            id.to_string().into(),
+            enum_str(&change.to)
+                .map_err(|e| OhraError::Storage(e.to_string()))?
+                .into(),
+            change.finished_at.map(to_ms).into(),
+            change.detail.clone().into(),
+            change.heartbeat_at.map(to_ms).into(),
+        ];
+        for state in expected {
+            values.push(
+                enum_str(state)
+                    .map_err(|e| OhraError::Storage(e.to_string()))?
+                    .into(),
+            );
+        }
+        let marks: Vec<String> = (6..values.len() + 1).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "UPDATE task SET state=?2, finished_ms=?3, \
+             detail=CASE WHEN ?2='running' THEN ?4 ELSE COALESCE(?4, detail) END, \
+             heartbeat_ms=COALESCE(?5, heartbeat_ms) WHERE id=?1 AND state IN ({})",
+            marks.join(",")
+        );
+        self.write(move |tx| Ok(tx.execute(&sql, rusqlite::params_from_iter(values))? == 1))
+            .await
+    }
+
+    async fn update_task_if(&self, t: &TaskRecord, expected: TaskState) -> Result<bool> {
+        let t = t.clone();
+        let expected = enum_str(&expected).map_err(|e| OhraError::Storage(e.to_string()))?;
+        self.write(move |tx| {
+            let sql = format!("UPDATE task SET {UPSERT_TASK_SET} WHERE id=?1 AND state=?17");
+            let changed = tx.execute(
+                &sql,
+                params![
+                    t.id.to_string(),
+                    t.outcome.0,
+                    t.workflow,
+                    path_str(&t.repo_root),
+                    t.base_sha,
+                    t.branch,
+                    enum_str(&t.state)?,
+                    to_ms(t.deadline.0),
+                    t.cost_ceiling.map(cents).transpose()?,
+                    cents(t.cost_spent)?,
+                    t.contract_hash.map(|h| h.to_string()),
+                    t.heartbeat_at.map(to_ms),
+                    t.round,
+                    to_ms(t.created_at),
+                    t.finished_at.map(to_ms),
+                    t.detail,
+                    expected,
+                ],
+            )?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn add_cost(&self, id: &TaskId, delta: CostCents) -> Result<()> {
+        let (id, delta) = (
+            id.to_string(),
+            cents(delta).map_err(|e| OhraError::Storage(e.to_string()))?,
+        );
+        self.write(move |tx| {
+            let n = tx.execute(
+                "UPDATE task SET cost_spent=cost_spent+?2 WHERE id=?1",
+                params![id, delta],
+            )?;
+            expect_one(n, "task")
+        })
+        .await
+    }
+
+    async fn set_round(&self, id: &TaskId, round: u32) -> Result<()> {
+        let id = id.to_string();
+        self.write(move |tx| {
+            let n = tx.execute("UPDATE task SET round=?2 WHERE id=?1", params![id, round])?;
+            expect_one(n, "task")
+        })
+        .await
+    }
+
+    async fn clear_heartbeat(&self, id: &TaskId) -> Result<()> {
+        let id = id.to_string();
+        self.write(move |tx| {
+            let n = tx.execute("UPDATE task SET heartbeat_ms=NULL WHERE id=?1", params![id])?;
+            expect_one(n, "task")
         })
         .await
     }

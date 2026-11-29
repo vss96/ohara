@@ -1,0 +1,162 @@
+//! Running the supervisor in the foreground (`approve`, `resume`) and
+//! `ohara task stop`.
+
+use std::io::Write;
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use ohara_core::task::{StateChange, TaskId, TaskRecord, TaskState, TaskStore};
+use ohara_harness::agent::roles::RoleRunner;
+use ohara_harness::git::Git;
+use ohara_harness::supervisor::Supervisor;
+
+use super::view::heartbeat_is_fresh;
+use super::worktree_path;
+
+async fn get(store: &dyn TaskStore, id: &TaskId) -> Result<TaskRecord> {
+    store
+        .get_task(id)
+        .await?
+        .with_context(|| format!("no task {id}"))
+}
+
+/// Run the supervisor for `id` until it hands back, then report the result.
+/// Ctrl-C stops the task (see [`supervise_until`]).
+pub async fn supervise(
+    store: Arc<dyn TaskStore>,
+    runner: RoleRunner,
+    id: &TaskId,
+    out: &mut dyn Write,
+) -> Result<TaskRecord> {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!("cannot listen for Ctrl-C: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+    supervise_until(store, runner, id, out, ctrl_c).await
+}
+
+/// [`supervise`], ending early when `cancel` resolves: the supervisor is
+/// dropped (its agent's process group is killed by the runner's drop guard)
+/// and the task is marked `Stopped` with its heartbeat cleared, so
+/// `ohara task resume` can pick it up at once.
+pub async fn supervise_until(
+    store: Arc<dyn TaskStore>,
+    runner: RoleRunner,
+    id: &TaskId,
+    out: &mut dyn Write,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<TaskRecord> {
+    let git = Git::new(worktree_path(id)?);
+    writeln!(
+        out,
+        "task {id}: supervising (Ctrl-C or `ohara task stop {id}` to stop)"
+    )?;
+    let supervisor = Supervisor::new(store.clone(), runner, git);
+    let finished = tokio::select! {
+        ran = supervisor.run(id) => Some(ran),
+        _ = cancel => None,
+    };
+    match finished {
+        Some(ran) => {
+            ran.with_context(|| format!("supervising task {id}"))?;
+        }
+        None => {
+            let change = StateChange {
+                to: TaskState::Stopped,
+                finished_at: Some(Utc::now()),
+                detail: Some("interrupted".to_string()),
+                heartbeat_at: None,
+            };
+            store
+                .set_state_if(id, &[TaskState::Running], &change)
+                .await?;
+            store.clear_heartbeat(id).await?;
+            writeln!(out, "task {id}: interrupted; stopped")?;
+        }
+    }
+    let t = get(&*store, id).await?;
+    let detail = t
+        .detail
+        .as_deref()
+        .map(|d| format!(" ({d})"))
+        .unwrap_or_default();
+    writeln!(
+        out,
+        "task {id} {}{detail}; branch {} is at its last checkpoint (round {})",
+        t.state.as_str(),
+        t.branch,
+        t.round
+    )?;
+    Ok(t)
+}
+
+/// `ohara task stop`: mark the task `Stopped`. A running supervisor sees it
+/// between phases, discards the unfinished round and hands back.
+pub async fn stop(store: &dyn TaskStore, id: &TaskId, now: DateTime<Utc>) -> Result<TaskRecord> {
+    let change = StateChange {
+        to: TaskState::Stopped,
+        finished_at: Some(now),
+        detail: None,
+        heartbeat_at: None,
+    };
+    let stoppable = [
+        TaskState::Running,
+        TaskState::AwaitingApproval,
+        TaskState::Drafting,
+    ];
+    if !store.set_state_if(id, &stoppable, &change).await? {
+        let task = get(store, id).await?;
+        bail!("task {id} is already {}", task.state.as_str());
+    }
+    get(store, id).await
+}
+
+/// Make `id` resumable: a running or stopped task whose deadline is still
+/// ahead and whose heartbeat is stale or cleared. A task whose supervisor is
+/// still heartbeating is refused, whatever its state.
+pub async fn prepare_resume(
+    store: &dyn TaskStore,
+    id: &TaskId,
+    now: DateTime<Utc>,
+) -> Result<TaskRecord> {
+    let task = get(store, id).await?;
+    // Whatever the state, a fresh heartbeat means a supervisor may still be
+    // working in the worktree (a stopped one notices only between phases).
+    if let Some(at) = task.heartbeat_at.filter(|_| heartbeat_is_fresh(&task, now)) {
+        bail!(
+            "task {id}'s supervisor is alive (heartbeat {}s ago); wait for it to hand back, or stop it: ohara task stop {id}",
+            (now - at).num_seconds()
+        );
+    }
+    match task.state {
+        TaskState::Running | TaskState::Stopped => {}
+        other => bail!(
+            "task {id} is {}; only interrupted or stopped tasks resume",
+            other.as_str()
+        ),
+    }
+    if task.deadline.0 <= now {
+        bail!(
+            "task {id}: its deadline {} has passed",
+            task.deadline.0.to_rfc3339()
+        );
+    }
+    let change = StateChange {
+        to: TaskState::Running,
+        finished_at: None,
+        detail: None,
+        heartbeat_at: Some(now),
+    };
+    if !store.set_state_if(id, &[task.state], &change).await? {
+        bail!("task {id} changed state while resuming; try again");
+    }
+    Ok(TaskRecord {
+        state: TaskState::Running,
+        heartbeat_at: Some(now),
+        finished_at: None,
+        ..task
+    })
+}

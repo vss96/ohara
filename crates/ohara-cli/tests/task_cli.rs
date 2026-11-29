@@ -11,10 +11,13 @@ use clap::{Parser, Subcommand};
 use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, CreateOpts};
+use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise, supervise_until};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
 use ohara_core::task::decision::DecisionRecord;
-use ohara_core::task::{RuntimeName, StepRecord, TaskId, TaskRecord, TaskState, TaskStore};
+use ohara_core::task::{
+    CostCents, RuntimeName, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
+};
 use ohara_harness::agent::fake::FakeRuntime;
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::agent::{AgentOutcome, AgentStatus};
@@ -208,6 +211,11 @@ fn clap_surface() {
     assert_eq!(create.outcome.as_deref(), Some("ship it"));
     assert!(create.command.is_none());
     assert!(parse_task(&["x", "--for", "1h", "--until", "23:59"]).is_err());
+    let stop = parse_task(&["stop", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).unwrap();
+    assert!(matches!(stop.command, Some(TaskCmd::Stop { .. })));
+    let resume = parse_task(&["resume", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).unwrap();
+    assert!(matches!(resume.command, Some(TaskCmd::Resume { .. })));
+    assert!(parse_task(&["stop"]).is_err(), "stop needs an id");
     let none = parse_task(&["x"]).unwrap();
     let err = resolve_budget(&none, Utc::now()).unwrap_err();
     assert!(err.to_string().contains("--for"), "{err}");
@@ -271,7 +279,7 @@ async fn approve_prints_frozen_contract_and_hash() {
     );
 }
 
-/// Fails the first `update_task` that moves a task to Running.
+/// Fails the first write that moves a task to Running.
 struct Flaky<'a> {
     inner: &'a SqliteTaskStore,
     armed: std::sync::atomic::AtomicBool,
@@ -309,6 +317,38 @@ impl TaskStore for Flaky<'_> {
     }
     async fn list_decisions(&self, id: &TaskId) -> ohara_core::Result<Vec<DecisionRecord>> {
         self.inner.list_decisions(id).await
+    }
+    async fn set_state_if(
+        &self,
+        id: &TaskId,
+        expected: &[TaskState],
+        change: &StateChange,
+    ) -> ohara_core::Result<bool> {
+        let running = change.to == TaskState::Running;
+        if running && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ohara_core::OhraError::Storage("injected failure".into()));
+        }
+        self.inner.set_state_if(id, expected, change).await
+    }
+    async fn update_task_if(
+        &self,
+        t: &TaskRecord,
+        expected: TaskState,
+    ) -> ohara_core::Result<bool> {
+        let running = t.state == TaskState::Running;
+        if running && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ohara_core::OhraError::Storage("injected failure".into()));
+        }
+        self.inner.update_task_if(t, expected).await
+    }
+    async fn add_cost(&self, id: &TaskId, delta: CostCents) -> ohara_core::Result<()> {
+        self.inner.add_cost(id, delta).await
+    }
+    async fn set_round(&self, id: &TaskId, round: u32) -> ohara_core::Result<()> {
+        self.inner.set_round(id, round).await
+    }
+    async fn clear_heartbeat(&self, id: &TaskId) -> ohara_core::Result<()> {
+        self.inner.clear_heartbeat(id).await
     }
 }
 
@@ -581,6 +621,204 @@ async fn edit_replaces_contract_and_reprompts_on_invalid() {
     assert_eq!(calls, 2);
 }
 
+async fn approved(env: &Env, at: DateTime<Utc>) -> TaskRecord {
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(env, Budget::For(Duration::hours(1))),
+        at,
+    )
+    .await
+    .unwrap();
+    approve(&env.store, &t.id, at, None).await.unwrap()
+}
+
+#[tokio::test]
+async fn stop_marks_task_stopped_and_refuses_finished_tasks() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    let stopped = stop(&env.store, &t.id, Utc::now()).await.unwrap();
+    assert_eq!(stopped.state, TaskState::Stopped);
+    assert!(stopped.finished_at.is_some());
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped);
+    let err = stop(&env.store, &t.id, Utc::now()).await.unwrap_err();
+    assert!(err.to_string().contains("already stopped"), "{err}");
+}
+
+#[tokio::test]
+async fn resume_needs_an_interrupted_or_stopped_task() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    let err = prepare_resume(&env.store, &t.id, now).await.unwrap_err();
+    assert!(err.to_string().contains("supervisor is alive"), "{err}");
+
+    // Two minutes without a heartbeat: interrupted, so it resumes.
+    let later = now + Duration::seconds(120);
+    let resumed = prepare_resume(&env.store, &t.id, later).await.unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
+    assert_eq!(resumed.heartbeat_at, Some(later));
+
+    // Stopped, and its supervisor's heartbeat has gone stale.
+    stop(&env.store, &t.id, later).await.unwrap();
+    let much_later = later + Duration::seconds(120);
+    let resumed = prepare_resume(&env.store, &t.id, much_later).await.unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
+    assert_eq!(resumed.finished_at, None);
+
+    stop(&env.store, &t.id, much_later).await.unwrap();
+    let past_deadline = resumed.deadline.0 + Duration::seconds(1);
+    let err = prepare_resume(&env.store, &t.id, past_deadline)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("deadline"), "{err}");
+}
+
+#[tokio::test]
+async fn resumed_task_does_not_keep_interrupted_detail() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    let interrupted = StateChange {
+        to: TaskState::Stopped,
+        finished_at: Some(now),
+        detail: Some("interrupted".to_string()),
+        heartbeat_at: None,
+    };
+    assert!(env
+        .store
+        .set_state_if(&t.id, &[TaskState::Running], &interrupted)
+        .await
+        .unwrap());
+    env.store.clear_heartbeat(&t.id).await.unwrap();
+    prepare_resume(&env.store, &t.id, now).await.unwrap();
+    let done = StateChange {
+        to: TaskState::Succeeded,
+        finished_at: Some(now),
+        detail: None,
+        heartbeat_at: None,
+    };
+    assert!(env
+        .store
+        .set_state_if(&t.id, &[TaskState::Running], &done)
+        .await
+        .unwrap());
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_ne!(stored.detail.as_deref(), Some("interrupted"));
+}
+
+#[tokio::test]
+async fn supervising_a_stopped_task_hands_back_without_building() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    stop(&env.store, &t.id, Utc::now()).await.unwrap();
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    // `runner()` scripts only the contract role: a build attempt would fail.
+    let done = supervise(store, runner(), &t.id, &mut out).await.unwrap();
+    assert_eq!(done.state, TaskState::Stopped);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("stopped"), "{text}");
+    assert!(text.contains(&t.branch), "{text}");
+}
+
+#[tokio::test]
+async fn resume_refused_while_previous_supervisor_heartbeats() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    // Stopped, but the old supervisor may still be inside a long Build.
+    stop(&env.store, &t.id, now).await.unwrap();
+    let err = prepare_resume(&env.store, &t.id, now + Duration::seconds(10))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("heartbeat"), "{err}");
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped, "refusal changes nothing");
+
+    // A supervisor that exited cleanly cleared its heartbeat: resume at once.
+    env.store.clear_heartbeat(&t.id).await.unwrap();
+    let resumed = prepare_resume(&env.store, &t.id, now + Duration::seconds(10))
+        .await
+        .unwrap();
+    assert_eq!(resumed.state, TaskState::Running);
+}
+
+/// Builder that signals it started, then never returns.
+struct Hang {
+    name: RuntimeName,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl ohara_harness::agent::AgentRuntime for Hang {
+    fn name(&self) -> &RuntimeName {
+        &self.name
+    }
+    async fn run(
+        &self,
+        _req: ohara_harness::agent::AgentRequest,
+    ) -> ohara_harness::Result<AgentOutcome> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+fn hanging_builder(entered: Arc<tokio::sync::Notify>) -> RoleRunner {
+    let name = RuntimeName("hang".into());
+    let spec = RuntimeSpec {
+        kind: RuntimeKind::Fake,
+        model: None,
+        command: None,
+        prompt: None,
+        done: None,
+    };
+    let cfg = HarnessConfig {
+        runtimes: BTreeMap::from([(name.clone(), spec)]),
+        roles: RoleMap(BTreeMap::from([(
+            ohara_core::task::Role::Builder,
+            vec![name.clone()],
+        )])),
+    };
+    let rt = Arc::new(Hang { name, entered });
+    RoleRunner::new(&cfg, move |_, _| {
+        rt.clone() as Arc<dyn ohara_harness::agent::AgentRuntime>
+    })
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_stops_the_foreground_supervisor() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t = approved(&env, Utc::now()).await;
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancel = {
+        let entered = entered.clone();
+        async move { entered.notified().await }
+    };
+    let mut out = Vec::new();
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        supervise_until(store, hanging_builder(entered), &t.id, &mut out, cancel),
+    )
+    .await
+    .expect("cancel must end supervision")
+    .unwrap();
+    assert_eq!(done.state, TaskState::Stopped);
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped);
+    assert!(stored.finished_at.is_some());
+    assert_eq!(stored.heartbeat_at, None, "resumable at once");
+}
+
 #[tokio::test]
 async fn approve_takes_the_tighter_cost_ceiling_from_the_contract() {
     let _g = env_lock().lock().await;
@@ -626,4 +864,90 @@ async fn approve_takes_the_tighter_cost_ceiling_from_the_contract() {
         let reread = env.store.get_task(&t.id).await.unwrap().unwrap();
         assert_eq!(reread.cost_ceiling.map(|c| c.0), Some(want));
     }
+}
+
+/// `ohara task stop` for the only task in `state`, run from sync code
+/// (an editor or a fake agent) as a separate process would.
+fn stop_the_task_in(state: TaskState) {
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            let s = SqliteTaskStore::open_default().await.unwrap();
+            let t = s
+                .list_tasks()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.state == state)
+                .expect("a task in that state");
+            stop(&s, &t.id, Utc::now()).await.unwrap();
+        })
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_approve_edit_is_kept() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    let mut editor = |_: &Path| -> anyhow::Result<()> {
+        stop_the_task_in(TaskState::AwaitingApproval);
+        Ok(())
+    };
+    let err = approve(&env.store, &t.id, now, Some(&mut editor))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stopped"), "{err}");
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_drafting_is_kept() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let name = RuntimeName("fake".into());
+    let spec = RuntimeSpec {
+        kind: RuntimeKind::Fake,
+        model: None,
+        command: None,
+        prompt: None,
+        done: None,
+    };
+    let cfg = HarnessConfig {
+        runtimes: BTreeMap::from([(name.clone(), spec)]),
+        roles: RoleMap(BTreeMap::from([(
+            ohara_core::task::Role::Contract,
+            vec![name.clone()],
+        )])),
+    };
+    let outcome = AgentOutcome {
+        status: AgentStatus::Completed,
+        final_message: "done".into(),
+        cost: None,
+        exit_code: Some(0),
+    };
+    let fake = Arc::new(
+        FakeRuntime::new(name, vec![outcome]).with_edit(|_| stop_the_task_in(TaskState::Drafting)),
+    );
+    let runner = RoleRunner::new(&cfg, move |_, _| fake.clone()).unwrap();
+    let err = create(
+        &env.store,
+        &runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        Utc::now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("stopped"), "{err:#}");
+    let tasks = env.store.list_tasks().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, TaskState::Stopped);
 }

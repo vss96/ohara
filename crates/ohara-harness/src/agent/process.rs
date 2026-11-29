@@ -15,15 +15,47 @@ use crate::error::{Error, Result};
 pub const STDOUT_TAIL_CAP: usize = 64 * 1024;
 
 /// Grace allowed for the killed child to be reaped after the deadline.
-const REAP_GRACE: Duration = Duration::from_secs(5);
+/// Together with [`KILL_CMD_TIMEOUT`] and [`DRAIN_GRACE`] this stays under
+/// the supervisor's 2 s kill grace, so a deadline kill returns before the
+/// supervisor gives up on the run.
+const REAP_GRACE: Duration = Duration::from_millis(1000);
 
 /// Upper bound on the helper `kill` invocation, keeping the deadline bound strict.
-const KILL_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+const KILL_CMD_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long to keep collecting queued output after the child is done/killed.
 const DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 const READ_CHUNK: usize = 8 * 1024;
+
+/// SIGKILLs the child's whole process group when dropped, unless disarmed
+/// once the child has been reaped (after that its pid, and so the group id,
+/// may be reused). `kill_on_drop` alone reaches only the direct child, so a
+/// cancelled run (supervisor timeout, Ctrl-C) would otherwise orphan the
+/// agent's workers. Synchronous on purpose: `Drop` cannot await.
+struct GroupKill(Option<u32>);
+
+impl GroupKill {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        let Some(pid) = self.0 else { return };
+        let target = format!("-{pid}");
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Err(e) = killed {
+            tracing::warn!("kill of process group {pid} on drop failed: {e}");
+        }
+    }
+}
 
 /// How a streamed child process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +130,7 @@ pub async fn run_streaming_env(
         .spawn()
         .map_err(|e| Error::Spawn(format!("{program}: {e}")))?;
     let pid = child.id();
+    let mut group = GroupKill(pid);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut readers = Vec::new();
@@ -138,7 +171,11 @@ pub async fn run_streaming_env(
             }
             exited = child.wait() => {
                 match exited {
-                    Ok(st) => status = Some(st),
+                    Ok(st) => {
+                        // Reaped: the pid (and group id) may be reused now.
+                        group.disarm();
+                        status = Some(st);
+                    }
                     Err(e) => failure = Some(e.into()),
                 }
                 break;
@@ -172,10 +209,16 @@ pub async fn run_streaming_env(
     }
     let status = match status {
         Some(st) => Some(st),
-        None => tokio::time::timeout(REAP_GRACE, child.wait())
-            .await
-            .ok()
-            .transpose()?,
+        None => {
+            let reaped = tokio::time::timeout(REAP_GRACE, child.wait())
+                .await
+                .ok()
+                .transpose()?;
+            if reaped.is_some() {
+                group.disarm();
+            }
+            reaped
+        }
     };
     log.flush().await?;
     let code = status.and_then(|st| st.code());
@@ -321,6 +364,43 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(gone, "grandchild {pid} survived the deadline kill");
+    }
+
+    #[tokio::test]
+    async fn dropped_run_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let argv = sh(&script);
+        let log = dir.path().join("t.log");
+        let run = run_streaming(&argv, None, dir.path(), far(), &log);
+        let ready = async {
+            while !pidfile.exists() || std::fs::read_to_string(&pidfile).unwrap().trim().is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = run => panic!("run should still be waiting"),
+            _ = ready => {}
+        }
+        // The run future is dropped here, as when a supervisor is cancelled.
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut gone = false;
+        for _ in 0..20 {
+            gone = !alive(&pid);
+            if gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid])
+            .status();
+        assert!(gone, "grandchild {pid} survived the dropped run");
     }
 
     #[tokio::test]

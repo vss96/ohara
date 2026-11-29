@@ -19,6 +19,12 @@ pub fn display_state(t: &TaskRecord, now: DateTime<Utc>) -> &'static str {
     t.state.as_str()
 }
 
+/// True while a supervisor's heartbeat for `t` is younger than the
+/// staleness window: some process may still be working on the task.
+pub fn heartbeat_is_fresh(t: &TaskRecord, now: DateTime<Utc>) -> bool {
+    t.heartbeat_at.is_some_and(|h| now - h <= STALE_AFTER)
+}
+
 fn one_line(s: &str, max: usize) -> String {
     let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
