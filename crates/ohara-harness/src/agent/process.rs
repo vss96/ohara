@@ -367,6 +367,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn normal_exit_leaves_no_grandchildren_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 60 & echo $! > {}", pidfile.display());
+        let exit = run_streaming(
+            &sh(&script),
+            None,
+            dir.path(),
+            far(),
+            &dir.path().join("t.log"),
+        )
+        .await
+        .unwrap();
+        assert!(!exit.killed_at_deadline);
+        let pid = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut gone = false;
+        for _ in 0..20 {
+            gone = !alive(&pid);
+            if gone {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(gone, "grandchild {pid} outlived the agent's exit");
+    }
+
+    #[tokio::test]
     async fn dropped_run_kills_grandchildren() {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
