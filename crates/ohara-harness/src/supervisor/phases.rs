@@ -5,6 +5,7 @@ use ohara_core::task::{CostCents, Role, RuntimeName, StepRecord, StepState};
 
 use super::clock::DEADLINE;
 use super::isolation::Baseline;
+use super::resume::BASELINE_FILE;
 use super::{blocking, prompt, reset_to, unwind, End, Next, Phase, Run, Supervisor};
 use crate::agent::{AgentRequest, AgentStatus};
 use crate::contract::check::check;
@@ -75,8 +76,15 @@ impl Supervisor {
     pub(super) async fn build(&self, run: &mut Run) -> Result<Next> {
         let round = run.round;
         self.store.set_round(&run.id, round).await?;
-        let git = self.git.clone();
-        run.baseline = Some(blocking(move || Baseline::take(&git)).await?);
+        let (git, saved) = (self.git.clone(), run.task_dir.join(BASELINE_FILE));
+        run.baseline = Some(
+            blocking(move || {
+                let b = Baseline::take(&git)?;
+                b.save(&saved)?;
+                Ok(b)
+            })
+            .await?,
+        );
         let task = self.task(&run.id).await?;
         let decisions = self.store.list_decisions(&run.id).await?;
         let prompt = prompt::builder(
@@ -114,8 +122,14 @@ impl Supervisor {
             transcript,
             summary: None,
         };
-        let (git, checkpoint) = (self.git.clone(), run.checkpoint.clone());
-        let reset = move || reset_to(&git, &checkpoint);
+        let (git, checkpoint, base) = (
+            self.git.clone(),
+            run.checkpoint.clone(),
+            run.baseline.clone(),
+        );
+        // A failover attempt starts from the unwound round, never from the
+        // previous attempt's metadata or ignored files.
+        let reset = move || unwind(&git, base.as_ref(), &checkpoint);
         let limit = run.clock.build_limit(Utc::now());
         let ran = tokio::time::timeout(
             limit,

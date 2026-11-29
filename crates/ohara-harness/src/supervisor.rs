@@ -214,7 +214,7 @@ impl Supervisor {
             .ok_or_else(|| Error::Config("task worktree has no parent directory".into()))?
             .to_path_buf();
         let heartbeat = Heartbeat::start(self.store.clone(), *id, self.heartbeat_every);
-        let (round, checkpoint) = self.prepare(&task).await?;
+        let (round, checkpoint) = self.prepare(&task, &task_dir).await?;
         let mut run = Run {
             id: *id,
             clock: Clock::new(&task, &contract),

@@ -2,7 +2,10 @@
 //! round's side effects past the checkpoint.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::git::Git;
@@ -11,7 +14,7 @@ use crate::git::Git;
 const KEEP: [&str; 3] = ["target", "node_modules", ".venv"];
 
 /// What the worktree looked like before a round's build.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Baseline {
     /// Each metadata file and its content (`None` when missing).
     meta: Vec<(PathBuf, Option<Vec<u8>>)>,
@@ -24,6 +27,36 @@ fn read_opt(path: &Path) -> Result<Option<Vec<u8>>> {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// What is at a metadata path now, without following symlinks.
+enum Current {
+    Missing,
+    /// A regular file and its content.
+    File(Vec<u8>),
+    /// A symlink, directory or anything else: never read or written through.
+    Other,
+}
+
+fn current(path: &Path) -> Result<Current> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Current::Missing),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(Current::Other);
+    }
+    Ok(Current::File(std::fs::read(path)?))
+}
+
+/// True when `now` still matches the snapshot `before`.
+fn unchanged(before: &Option<Vec<u8>>, now: &Current) -> bool {
+    match now {
+        Current::Missing => same(before, &None),
+        Current::File(bytes) => same(before, &Some(bytes.clone())),
+        Current::Other => false,
     }
 }
 
@@ -53,28 +86,61 @@ impl Baseline {
         })
     }
 
-    /// True when any metadata file differs from the snapshot.
+    /// True when any metadata file differs from the snapshot (a file
+    /// replaced by a symlink always counts as changed).
     pub(super) fn meta_changed(&self) -> Result<bool> {
         for (path, before) in &self.meta {
-            if !same(before, &read_opt(path)?) {
+            if !unchanged(before, &current(path)?) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Put every metadata file back as snapshotted.
+    /// Put every metadata file back as snapshotted. Whatever is there now is
+    /// removed first (a symlink is removed, never written through) and the
+    /// original content is written to a newly created file.
     pub(super) fn restore_meta(&self) -> Result<()> {
         for (path, before) in &self.meta {
-            if same(before, &read_opt(path)?) {
+            let now = current(path)?;
+            if unchanged(before, &now) {
                 continue;
             }
-            match before {
-                Some(bytes) => std::fs::write(path, bytes)?,
-                None => std::fs::remove_file(path)?,
+            match now {
+                Current::Missing => {}
+                Current::File(_) => std::fs::remove_file(path)?,
+                Current::Other => match std::fs::symlink_metadata(path)?.is_dir() {
+                    true => std::fs::remove_dir_all(path)?,
+                    false => std::fs::remove_file(path)?,
+                },
+            }
+            if let Some(bytes) = before {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)?
+                    .write_all(bytes)?;
             }
         }
         Ok(())
+    }
+
+    /// Persist the baseline so a resumed run can unwind an interrupted round.
+    pub(super) fn save(&self, path: &Path) -> Result<()> {
+        let json =
+            serde_json::to_vec(self).map_err(|e| Error::Runtime(format!("round baseline: {e}")))?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// A baseline saved by [`Baseline::save`], if there is one.
+    pub(super) fn load(path: &Path) -> Result<Option<Self>> {
+        let Some(bytes) = read_opt(path)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| Error::Runtime(format!("round baseline {}: {e}", path.display())))
     }
 
     /// Remove ignored paths created since the snapshot, except caches on the

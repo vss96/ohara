@@ -2,7 +2,13 @@
 
 use ohara_core::task::{StepRecord, StepState, TaskRecord};
 
-use super::{blocking, reset_to, Supervisor};
+use std::path::Path;
+
+use super::isolation::Baseline;
+use super::{blocking, unwind, Supervisor};
+
+/// The current round's baseline, under the task directory.
+pub(super) const BASELINE_FILE: &str = "round-baseline.json";
 use crate::error::Result;
 
 /// The newest build step whose round was guarded and committed: `Passed`
@@ -22,10 +28,16 @@ impl Supervisor {
     /// 1. Steps left `Running` (a crashed supervisor) become `Aborted`.
     /// 2. The checkpoint is the newest committed build step's `head_sha`,
     ///    else the task's base commit; the worktree is reset hard to it.
+    ///    A saved round baseline is unwound first (metadata restored, new
+    ///    ignored files removed).
     /// 3. The next round is one past every round already used (round 0 is
     ///    drafting), so an interrupted round is never re-run under its
     ///    number; proposals it left unsettled are rejected.
-    pub(super) async fn prepare(&self, task: &TaskRecord) -> Result<(u32, String)> {
+    pub(super) async fn prepare(
+        &self,
+        task: &TaskRecord,
+        task_dir: &Path,
+    ) -> Result<(u32, String)> {
         self.abort_running(&task.id, |_| true, "supervisor interrupted")
             .await?;
         let steps = self.store.list_steps(&task.id).await?;
@@ -38,8 +50,14 @@ impl Supervisor {
             "round abandoned: supervisor interrupted",
         )
         .await?;
-        let (git, sha) = (self.git.clone(), checkpoint.clone());
-        blocking(move || reset_to(&git, &sha)).await?;
+        // A round cut short (crash, Ctrl-C) never ran its unwind: restore its
+        // git metadata and drop its new ignored files before resetting.
+        let (git, sha, saved) = (
+            self.git.clone(),
+            checkpoint.clone(),
+            task_dir.join(BASELINE_FILE),
+        );
+        blocking(move || unwind(&git, Baseline::load(&saved)?.as_ref(), &sha)).await?;
         Ok((round, checkpoint))
     }
 }
