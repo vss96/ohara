@@ -67,9 +67,12 @@ work. Supply scripts with `--edit`.
 Approval also protects the files the scripts run: every tracked file a
 script names (`python check_totals.py`, `./scripts/check.sh`, the value of
 `--manifest-path=sub/Cargo.toml`) is added to the frozen contract's
-`protected_paths`, so a builder cannot pass a check by rewriting it. A
-tracked symlink protects its target too, and one that leads outside the
-worktree makes approval fail. Files that do not exist yet (outputs such as
+`protected_paths`, so a builder cannot pass a check by rewriting it. Names
+are protected literally (`check[ab].py` protects only that file). A tracked
+symlink protects its target too. Approval fails, naming the file, when a
+script file is a link to another link, to a directory or to something
+outside the worktree, or is reached through a symlinked directory: name
+the real file instead. Files that do not exist yet (outputs such as
 `done.txt`) are not added.
 
 Script arguments are read exactly. Inside a shell's `-c` string
