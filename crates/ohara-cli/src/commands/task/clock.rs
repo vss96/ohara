@@ -29,13 +29,15 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
             .with_context(|| format!("invalid duration {s:?}: expected e.g. 90m, 2h, 1h30m"))?;
         digits.clear();
         let unit = match ch {
-            's' => Duration::seconds(n),
-            'm' => Duration::minutes(n),
-            'h' => Duration::hours(n),
-            'd' => Duration::days(n),
+            's' => Duration::try_seconds(n),
+            'm' => Duration::try_minutes(n),
+            'h' => Duration::try_hours(n),
+            'd' => Duration::try_days(n),
             other => bail!("invalid duration {s:?}: unknown unit {other:?}"),
         };
-        total += unit;
+        total = unit
+            .and_then(|u| total.checked_add(&u))
+            .with_context(|| format!("invalid duration {s:?}: too large"))?;
         any = true;
     }
     if !digits.is_empty() || !any {
