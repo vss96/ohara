@@ -1,5 +1,6 @@
 //! Resume: every run starts from the newest recorded checkpoint.
 
+use ohara_core::task::decision::DecisionState;
 use ohara_core::task::{StepRecord, StepState, TaskRecord};
 
 use std::path::Path;
@@ -13,41 +14,68 @@ use crate::error::Result;
 
 /// The newest build step whose round was guarded and committed: `Passed`
 /// with a `head_sha` (only the Commit phase sets one on a build step).
-fn latest_checkpoint(steps: &[StepRecord]) -> Option<String> {
+fn latest_checkpoint(steps: &[StepRecord]) -> Option<&StepRecord> {
     steps
         .iter()
-        .filter(|s| s.round >= 1 && s.state == StepState::Passed)
-        .filter_map(|s| s.head_sha.as_ref().map(|sha| ((s.round, s.seq), sha)))
-        .max_by_key(|(key, _)| *key)
-        .map(|(_, sha)| sha.clone())
+        .filter(|s| s.round >= 1 && s.state == StepState::Passed && s.head_sha.is_some())
+        .max_by_key(|s| (s.round, s.seq))
+}
+
+/// Where a (re)started run begins.
+pub(super) struct Start {
+    /// The round to run (or, with `recheck`, to check).
+    pub(super) round: u32,
+    /// Highest round number already used.
+    pub(super) used: u32,
+    /// The checkpoint to work from.
+    pub(super) checkpoint: String,
+    /// The ref checkpoints advance (see `Run::head`).
+    pub(super) head: Option<String>,
+    /// The committed builder step of a round whose check never finished:
+    /// the run re-enters at `CheckContract` for it, so its proposals settle
+    /// against the checkpoint that was kept.
+    pub(super) recheck: Option<StepRecord>,
 }
 
 impl Supervisor {
-    /// Get the task ready to (re)start and return `(round, checkpoint,
-    /// head)`, `head` being the ref checkpoints advance (see `Run::head`).
+    /// Get the task ready to (re)start and return where it starts.
     ///
     /// 1. Steps left `Running` (a crashed supervisor) become `Aborted`.
     /// 2. The checkpoint is the newest committed build step's `head_sha`,
     ///    else the task's base commit; the worktree is reset hard to it.
     ///    A saved round baseline is unwound first (metadata restored, new
     ///    ignored files removed).
-    /// 3. The next round is one past every round already used (round 0 is
-    ///    drafting), so an interrupted round is never re-run under its
-    ///    number; proposals it left unsettled are rejected.
-    pub(super) async fn prepare(
-        &self,
-        task: &TaskRecord,
-        task_dir: &Path,
-    ) -> Result<(u32, String, Option<String>)> {
+    /// 3. If the newest checkpoint's round still has `Proposed` decisions
+    ///    (a crash between Commit and the check), the run re-enters at
+    ///    `CheckContract` for that round. Otherwise the next round is one
+    ///    past every round already used (round 0 is drafting), so an
+    ///    interrupted round is never re-run under its number. Other
+    ///    unsettled proposals are rejected.
+    pub(super) async fn prepare(&self, task: &TaskRecord, task_dir: &Path) -> Result<Start> {
         self.abort_running(&task.id, |_| true, "supervisor interrupted")
             .await?;
         let steps = self.store.list_steps(&task.id).await?;
-        let checkpoint = latest_checkpoint(&steps).unwrap_or_else(|| task.base_sha.clone());
-        let used = steps.iter().map(|s| s.round).max().unwrap_or(0);
-        let round = used.max(task.round) + 1;
+        let latest = latest_checkpoint(&steps).cloned();
+        let checkpoint = latest
+            .as_ref()
+            .and_then(|s| s.head_sha.clone())
+            .unwrap_or_else(|| task.base_sha.clone());
+        let used = steps
+            .iter()
+            .map(|s| s.round)
+            .max()
+            .unwrap_or(0)
+            .max(task.round);
+        let open = self.store.list_decisions(&task.id).await?;
+        let recheck = latest.filter(|s| {
+            open.iter()
+                .any(|d| d.round == s.round && d.state == DecisionState::Proposed)
+        });
+        let kept = recheck.as_ref().map(|s| s.round);
+        let round = kept.unwrap_or(used + 1);
         self.reject_proposed(
             &task.id,
-            |d| d.round < round,
+            |d| d.round <= used && Some(d.round) != kept,
             "round abandoned: supervisor interrupted",
         )
         .await?;
@@ -72,7 +100,13 @@ impl Supervisor {
             Ok(head)
         })
         .await?;
-        Ok((round, checkpoint, head))
+        Ok(Start {
+            round,
+            used,
+            checkpoint,
+            head,
+            recheck,
+        })
     }
 }
 
@@ -110,11 +144,8 @@ mod tests {
             step(2, 0, StepState::Passed, None),
             step(3, 0, StepState::Aborted, Some("bogus")),
         ];
-        assert_eq!(latest_checkpoint(&steps).as_deref(), Some("one"));
-        assert_eq!(
-            latest_checkpoint(&steps[..1]),
-            None,
-            "drafting is no checkpoint"
-        );
+        let sha = |steps: &[StepRecord]| latest_checkpoint(steps).and_then(|s| s.head_sha.clone());
+        assert_eq!(sha(&steps).as_deref(), Some("one"));
+        assert_eq!(sha(&steps[..1]), None, "drafting is no checkpoint");
     }
 }

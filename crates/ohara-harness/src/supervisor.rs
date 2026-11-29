@@ -100,6 +100,9 @@ struct Run {
     mcp_config: Option<PathBuf>,
     /// Current build round (>= 1; round 0 is contract drafting).
     round: u32,
+    /// Highest round number used before this run started; new rounds go
+    /// past it.
+    used: u32,
     /// Last guarded, committed checkpoint (or the task's base commit).
     checkpoint: String,
     /// The ref `HEAD` must be attached to (the task branch), or `None` when
@@ -120,7 +123,7 @@ struct Run {
 
 impl Run {
     fn next_round(&mut self) {
-        self.round += 1;
+        self.round = self.round.max(self.used) + 1;
         self.builder = None;
         self.tree = None;
         self.baseline = None;
@@ -264,7 +267,12 @@ impl Supervisor {
             .ok_or_else(|| Error::Config("task worktree has no parent directory".into()))?
             .to_path_buf();
         let heartbeat = Heartbeat::start(self.store.clone(), *id, self.heartbeat_every);
-        let (round, checkpoint, head) = self.prepare(&task, &task_dir).await?;
+        let start = self.prepare(&task, &task_dir).await?;
+        let first = match start.recheck {
+            Some(_) => Phase::CheckContract,
+            None => Phase::Build,
+        };
+        let (round, checkpoint) = (start.round, start.checkpoint);
         let mut run = Run {
             id: *id,
             clock: Clock::new(&task, &contract),
@@ -273,16 +281,17 @@ impl Supervisor {
             mcp_config: Some(mcp_config_for(id, &task_dir)?),
             task_dir,
             round,
+            used: start.used,
             checkpoint,
-            head,
+            head: start.head,
             last_check: None,
-            builder: None,
+            builder: start.recheck,
             tree: None,
             failed_builds: 0,
             baseline: None,
         };
         tracing::info!(task = %id, round, checkpoint = %run.checkpoint, "supervisor starting");
-        let end = self.drive(&mut run).await?;
+        let end = self.drive(&mut run, first).await?;
         let state = self.hand_back(&run, end).await?;
         // No supervisor runs the task any more: `resume` may start at once.
         heartbeat.stop().await;
@@ -292,8 +301,8 @@ impl Supervisor {
 
     /// The round loop. Stop and the clock are checked before every phase but
     /// `HandBack`, so a satisfied contract is never turned into a timeout.
-    async fn drive(&self, run: &mut Run) -> Result<End> {
-        let mut phase = Phase::Build;
+    async fn drive(&self, run: &mut Run, first: Phase) -> Result<End> {
+        let mut phase = first;
         loop {
             if phase == Phase::HandBack {
                 return Ok(End::Succeeded);
