@@ -22,6 +22,15 @@ async fn get(store: &dyn TaskStore, id: &TaskId) -> Result<TaskRecord> {
         .with_context(|| format!("no task {id}"))
 }
 
+/// Resolves when the user interrupts the CLI (Ctrl-C). Never resolves if
+/// the signal cannot be listened for.
+pub async fn shutdown() {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+        tracing::warn!("cannot listen for Ctrl-C: {e}");
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Run the supervisor for `id` until it hands back, then report the result.
 /// Ctrl-C stops the task (see [`supervise_until`]).
 pub async fn supervise(
@@ -30,13 +39,7 @@ pub async fn supervise(
     id: &TaskId,
     out: &mut dyn Write,
 ) -> Result<TaskRecord> {
-    let ctrl_c = async {
-        if let Err(e) = tokio::signal::ctrl_c().await {
-            tracing::warn!("cannot listen for Ctrl-C: {e}");
-            std::future::pending::<()>().await;
-        }
-    };
-    supervise_until(store, runner, id, out, ctrl_c).await
+    supervise_until(store, runner, id, out, shutdown()).await
 }
 
 /// `runner` with the task's workflow role overrides applied. A workflow that
@@ -189,6 +192,11 @@ pub async fn prepare_resume(
         bail!(
             "task {id}'s supervisor is alive (heartbeat {}s ago); wait for it to hand back, or stop it: ohara task stop {id}",
             (now - at).num_seconds()
+        );
+    }
+    if task.contract_hash.is_none() {
+        bail!(
+            "task {id} was never approved (stopped before its contract was frozen); start a new task instead"
         );
     }
     match task.state {

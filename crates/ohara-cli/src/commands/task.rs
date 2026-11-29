@@ -202,7 +202,7 @@ pub async fn create_flow(
         repo: args.repo,
         push: args.push,
     };
-    let task = create::create(store, runner, opts, now).await?;
+    let task = create::create_until(store, runner, opts, now, supervise::shutdown()).await?;
     writeln!(out, "task {} drafted", task.id)?;
     writeln!(out, "{}", std::fs::read_to_string(pending_path(&task.id)?)?)?;
     writeln!(out, "{SANDBOX_WARNING}")?;

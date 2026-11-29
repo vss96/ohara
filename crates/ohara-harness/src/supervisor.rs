@@ -224,12 +224,17 @@ impl Supervisor {
         if task.state != TaskState::Running {
             return Ok(task.state);
         }
-        let hash = task
-            .contract_hash
-            .ok_or_else(|| Error::Contract(format!("task {id} has no frozen contract")))?;
-        let (git, tid) = (self.git.clone(), *id);
-        let contract = match blocking(move || load_frozen(&git, &tid, &hash)).await {
-            Ok((c, _)) => c,
+        let frozen = match task.contract_hash {
+            Some(hash) => {
+                let (git, tid) = (self.git.clone(), *id);
+                blocking(move || load_frozen(&git, &tid, &hash).map(|(c, _)| (c, hash))).await
+            }
+            None => Err(Error::Contract(format!(
+                "task {id} has no frozen contract (never approved)"
+            ))),
+        };
+        let (contract, hash) = match frozen {
+            Ok(frozen) => frozen,
             Err(e @ Error::Contract(_)) => {
                 // A missing or altered frozen contract: never run agents.
                 tracing::warn!(task = %id, error = %e, "frozen contract unusable; aborting");
