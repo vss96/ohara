@@ -75,6 +75,23 @@ outside the worktree, or is reached through a symlinked directory: name
 the real file instead. Files that do not exist yet (outputs such as
 `done.txt`) are not added.
 
+**Letting the builder edit manifests.** A task that has to add a
+dependency or a workspace member needs to change a manifest. At
+`ohara task approve <ID> --edit` (or `e` at the prompt), add a top-level
+list to the contract:
+
+```toml
+allow_manifest_edits = ["Cargo.toml", "Cargo.lock"]
+```
+
+Entries are globs like `protected_paths`: `Cargo.toml` is the root
+manifest only; `**/Cargo.toml` is every one. Only the listed manifests and
+lockfiles become editable; anything in `protected_paths` stays protected,
+and an entry that matches everything (`**`) is refused. The list is frozen
+with the contract and is part of its hash. Only you can set it: the
+contract-drafting agent's draft (and the workflow template) always has it
+cleared.
+
 Script arguments are read exactly. Inside a shell's `-c` string
 (`sh -c "…"`) file names are picked out on a best-effort basis only (there
 is no shell parser, and a `cd` in the string is not followed), so name the
@@ -108,17 +125,21 @@ starting from the last checkpoint on the task branch:
    decisions are rejected, when the builder
    - changed a protected path: the contract's own list, the contract
      itself, `.ohara/`, a build manifest or test-runner config at any
-     depth, whether edited, deleted or newly created (`Cargo.toml`,
-     `.cargo/`, `rust-toolchain[.toml]`, `package.json`,
-     `pnpm-workspace.yaml`, `.npmrc`, `tsconfig*.json`, `jest.config.*`,
+     depth and in any letter case (so `makefile` counts as `Makefile`),
+     whether edited, deleted or newly created (`Cargo.toml`, `.cargo/`,
+     `rust-toolchain[.toml]`, `package.json`, `pnpm-workspace.yaml`,
+     `.npmrc`, `.yarnrc*`, `tsconfig*.json`, `jest.config.*`,
      `vitest.config.*`, `vite.config.*`, `babel.config.*`, `.babelrc*`,
      `pyproject.toml`, `setup.py`, `setup.cfg`, `tox.ini`, `pytest.ini`,
-     `conftest.py`, `noxfile.py`, `Makefile`, `GNUmakefile`, `justfile`,
-     `CMakeLists.txt`), or an existing lockfile (`Cargo.lock`,
-     `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`,
-     `uv.lock`, `Pipfile.lock`; creating one is allowed). A task that needs
-     a new dependency or package therefore cannot add it itself in phase
-     1: add it before creating the task;
+     `.pytest.ini`, `conftest.py`, `noxfile.py`, `build.gradle*`,
+     `settings.gradle*`, `gradle.properties`, `pom.xml`, `go.mod`,
+     `go.sum`, `go.work`, `Makefile`, `GNUmakefile`, `justfile`,
+     `.justfile`, `CMakeLists.txt`), or an existing lockfile
+     (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`,
+     `poetry.lock`, `uv.lock`, `Pipfile.lock`; creating one is allowed).
+     To let the builder change some of them (a task that must add a
+     dependency), list them under `allow_manifest_edits` when you approve
+     (see below);
    - weakened tests;
    - changed `info/exclude`, or an execution-relevant key of the shared
      repository `config` or the worktree's `config.worktree`: hooks,
@@ -219,6 +240,11 @@ can be resumed at once.
   the supervisor clears it; `resume` may then refuse the task for up to
   60 seconds.
 - Agents are not sandboxed (see the warning at the top).
+- **Git hook managers (husky).** `core.hooksPath` is one of the guarded
+  keys, and the task worktree shares its git config with your checkout.
+  A builder that runs `npm install` in a repository using husky sets
+  `core.hooksPath`, and every such round is discarded. Run `npm install`
+  (so husky is already set up) before you create the task.
 - The per-round baseline (`round-baseline.json` under the task directory) is
   trusted only under phase 1's no-sandbox model: an agent running as you
   could rewrite it.

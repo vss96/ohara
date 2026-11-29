@@ -45,8 +45,10 @@ reports no cost.
 
 **Cost.** Only `claude-code` reports what a run cost. `codex`, `agy` and
 `generic` runs have an unknown cost: the task's spend and its cost ceiling
-do not count them, and the hand-back summary lists every runtime whose
-cost was unknown.
+do not count them, and the hand-back summary lists the runtimes of those
+kinds that ran. A `claude-code` run killed before it ends (by `stop`, the
+deadline or a crash) reports nothing either, but it is not listed as
+unknown cost.
 
 ## Roles
 
