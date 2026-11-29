@@ -212,6 +212,20 @@ pub fn stop_message(before: &TaskRecord, now: DateTime<Utc>) -> String {
     )
 }
 
+/// `ohara task stop` (not implemented yet).
+pub async fn stop_and_hand_back(
+    store: Arc<dyn TaskStore>,
+    _runner: RoleRunner,
+    id: &TaskId,
+    now: DateTime<Utc>,
+    out: &mut dyn Write,
+) -> Result<TaskRecord> {
+    let before = get(&*store, id).await?;
+    let t = stop(&*store, id, now).await?;
+    writeln!(out, "{}", stop_message(&before, now))?;
+    Ok(t)
+}
+
 /// Make `id` resumable: an approved running or stopped task whose heartbeat
 /// is stale or cleared and none of whose agent process groups is alive. A task past its deadline resumes too: its supervisor
 /// unwinds the interrupted round and goes straight to hand-back. A task whose supervisor is
