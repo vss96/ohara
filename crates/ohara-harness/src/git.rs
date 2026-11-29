@@ -308,6 +308,42 @@ mod tests {
     }
 
     #[test]
+    fn harness_git_calls_never_run_repo_hooks() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        let first = git.commit_all("first").unwrap();
+        // Outside the work tree, so `clean` cannot remove the evidence.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let marker = elsewhere.path().join("hook-ran");
+        let hooks = dir.path().join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for name in [
+            "post-index-change",
+            "reference-transaction",
+            "post-checkout",
+        ] {
+            let hook = hooks.join(name);
+            std::fs::write(
+                &hook,
+                format!("#!/bin/sh\necho {name} >> '{}'\n", marker.display()),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(dir.path().join("b.txt"), "2").unwrap();
+        git.stage_tree().unwrap();
+        git.reset_hard(&first).unwrap();
+        git.clean().unwrap();
+        git.status_porcelain().unwrap();
+        assert!(
+            !marker.exists(),
+            "hook ran: {}",
+            std::fs::read_to_string(&marker).unwrap_or_default()
+        );
+    }
+
+    #[test]
     fn commit_all_refuses_non_repo_subdir_of_outer_repo() {
         let (outer, outer_git) = repo();
         std::fs::write(outer.path().join("a.txt"), "1").unwrap();
