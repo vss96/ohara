@@ -23,6 +23,7 @@
 - [`ohara status`](./cli/status.md)
 - [`ohara prune`](./cli/prune.md)
 - [`ohara task`](./cli/task.md)
+  - [Task configuration](./cli/task-config.md)
 - [`ohara update`](./cli/update.md)
 
 # Architecture
