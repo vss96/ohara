@@ -213,6 +213,7 @@ pub(crate) async fn draft_in(
         deadline: Deadline((now + DRAFT_TIME).min(task.deadline.0)),
         transcript: scratch.join("contract-draft.log"),
         model: None,
+        writable_dirs: vec![scratch.clone()],
     };
     // Drafting is round 0, so it never collides with build rounds (>= 1).
     let step = StepRecord {

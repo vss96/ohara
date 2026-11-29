@@ -188,6 +188,7 @@ mod tests {
             deadline: Deadline(Utc::now() + chrono::Duration::seconds(60)),
             transcript: PathBuf::from("t.log"),
             model: model.map(String::from),
+            writable_dirs: Vec::new(),
         }
     }
 

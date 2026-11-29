@@ -253,6 +253,7 @@ mod tests {
             deadline: Deadline(Utc::now()),
             transcript: "/tmp/t".into(),
             model: None,
+            writable_dirs: Vec::new(),
         }
     }
 

@@ -2,7 +2,7 @@
 //!
 //! Flags verified against `codex exec --help` on codex-cli 0.163.0:
 //! `--json` (JSONL events on stdout), `--skip-git-repo-check`, `-C/--cd <DIR>`,
-//! `-s/--sandbox workspace-write`, `-m/--model` and `-c key=value` (dotted
+//! `-s/--sandbox workspace-write`, `--add-dir <DIR>` (extra writable root), `-m/--model` and `-c key=value` (dotted
 //! path, value parsed as TOML). The prompt is the trailing positional
 //! argument. stdin is null (run_streaming), so codex does not wait for input.
 //!
@@ -61,6 +61,10 @@ impl CodexRuntime {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        for dir in &req.writable_dirs {
+            argv.push("--add-dir".to_string());
+            argv.push(dir.display().to_string());
+        }
         if let Some(model) = req.model.as_ref().or(self.model.as_ref()) {
             argv.push("-m".to_string());
             argv.push(model.clone());
@@ -251,10 +255,21 @@ mod tests {
             deadline: Deadline(Utc::now() + chrono::Duration::seconds(60)),
             transcript: PathBuf::from("t.log"),
             model: model.map(String::from),
+            writable_dirs: Vec::new(),
         }
     }
     fn rt(model: Option<&str>) -> CodexRuntime {
         CodexRuntime::new(RuntimeName("codex".into()), model.map(String::from))
+    }
+
+    #[test]
+    fn argv_grants_extra_writable_dirs() {
+        let mut r = req(None);
+        r.writable_dirs = vec![PathBuf::from("/tasks/t1/draft")];
+        let a = rt(None).argv(&r, &[]);
+        let i = a.iter().position(|x| x == "--add-dir").unwrap();
+        assert_eq!(a[i + 1], "/tasks/t1/draft");
+        assert!(i < a.iter().position(|x| x == "--").unwrap());
     }
 
     #[test]
