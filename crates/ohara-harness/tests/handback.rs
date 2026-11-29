@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use chrono::Utc;
 use ohara_core::task::{CostCents, Deadline, Outcome, TaskId, TaskRecord, TaskState};
 use ohara_harness::git::Git;
-use ohara_harness::handback::{cut_increments, publish, Increment, Outward, PrMode};
+use ohara_harness::handback::{cut_increments, publish, publish_with, Increment, Outward, PrMode};
 use ohara_harness::Result;
 
 fn repo() -> (tempfile::TempDir, Git) {
@@ -243,6 +243,25 @@ fn github_task() -> (tempfile::TempDir, Git, Vec<Increment>, TaskId) {
         .unwrap();
     let incs = stack(&git, &base, &rounds);
     (d, git, incs, TaskId::new())
+}
+
+#[test]
+fn draft_pr_body_carries_the_summary() {
+    let (_d, git, incs, id) = github_task();
+    let rec = Recorder::default();
+    let summary = "## Outcome\n\nsummary-marker\n";
+    publish_with(
+        &git,
+        &task(id, true),
+        &incs,
+        PrMode::Draft,
+        &rec,
+        Some(summary),
+    )
+    .unwrap();
+    let gh = &rec.calls()[1];
+    assert!(gh.contains("Rounds: 1"), "{gh}");
+    assert!(gh.contains("summary-marker"), "{gh}");
 }
 
 #[test]

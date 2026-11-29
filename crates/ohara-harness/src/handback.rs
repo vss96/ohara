@@ -173,9 +173,16 @@ fn first_line(s: &str, max: usize) -> String {
     }
 }
 
-/// Harness-built PR title and body: the task's outcome and the increment's
-/// facts only, never agent commit text.
-fn pr_text(task: &TaskRecord, inc: &Increment, total: usize, note: &Path) -> (String, String) {
+/// Harness-built PR title and body: the task's outcome, the increment's
+/// facts and the harness-built `summary` (when given), never agent commit
+/// text.
+fn pr_text(
+    task: &TaskRecord,
+    inc: &Increment,
+    total: usize,
+    note: &Path,
+    summary: Option<&str>,
+) -> (String, String) {
     let title = format!(
         "ohara: {} (part {}/{total})",
         first_line(&task.outcome.0, 70),
@@ -192,6 +199,10 @@ fn pr_text(task: &TaskRecord, inc: &Increment, total: usize, note: &Path) -> (St
         body.push_str("Over the diff budget: yes (a single round exceeded it)\n");
     }
     body.push_str(&format!("\nHand-back notes: {}\n", note.display()));
+    if let Some(summary) = summary {
+        body.push_str("\n---\n\n");
+        body.push_str(summary);
+    }
     (title, body)
 }
 
@@ -231,6 +242,19 @@ pub fn publish(
     pr: PrMode,
     outward: &dyn Outward,
 ) -> Result<Vec<Delivery>> {
+    publish_with(git, task, increments, pr, outward, None)
+}
+
+/// [`publish`], with the harness-built hand-back `summary` appended to every
+/// draft PR body.
+pub fn publish_with(
+    git: &Git,
+    task: &TaskRecord,
+    increments: &[Increment],
+    pr: PrMode,
+    outward: &dyn Outward,
+    summary: Option<&str>,
+) -> Result<Vec<Delivery>> {
     let Some(last) = increments.last() else {
         return Ok(Vec::new());
     };
@@ -249,7 +273,7 @@ pub fn publish(
     for inc in increments {
         let branch = increment_branch(task, inc.n, naming);
         git.branch_force(&branch, &inc.to)?;
-        let (title, body) = pr_text(task, inc, increments.len(), &notes);
+        let (title, body) = pr_text(task, inc, increments.len(), &notes, summary);
         let cmds = commands(&branch, &base, &title, &body);
         let mut delivery = Delivery {
             branch: branch.clone(),

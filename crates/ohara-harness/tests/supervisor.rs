@@ -529,6 +529,16 @@ async fn fixes_failing_test_and_succeeds() {
         note.contains(&format!("git push -u origin ohara/{low}/1")),
         "{note}"
     );
+    // The reports: summary (with the settled decision), the review page, and
+    // the saved check they were built from.
+    let dir = fx.worktree.parent().unwrap();
+    let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+    assert!(summary.contains("## Script results"), "{summary}");
+    assert!(summary.contains(&format!("ohara/{low}/1")), "{summary}");
+    let page = std::fs::read_to_string(dir.join("review.html")).unwrap();
+    assert!(page.contains("prefers-color-scheme"), "{page}");
+    let check = std::fs::read_to_string(dir.join("last-check.json")).unwrap();
+    assert!(check.contains("\"satisfied\": true"), "{check}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

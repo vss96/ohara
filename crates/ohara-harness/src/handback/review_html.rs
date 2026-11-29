@@ -6,16 +6,38 @@ use ohara_core::task::decision::DecisionRecord;
 use ohara_core::task::{StepRecord, TaskRecord};
 
 use crate::contract::check::CheckReport;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
-/// Render the page.
+/// The page skeleton; `__OHARA_DATA__` is replaced by the embedded JSON.
+const TEMPLATE: &str = include_str!("review.html.tmpl");
+
+/// JSON made safe to sit inside `<script type="application/json">`: every
+/// `<` becomes `\u003c` (so `</script>` and `<!--` cannot occur) and the
+/// U+2028/2029 line separators are escaped. Both are valid JSON escapes, so
+/// the text parses back to the same data.
+fn script_safe(json: &str) -> String {
+    json.replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Render the page: the task, its steps, decisions and last check, embedded
+/// as JSON and drawn by the page's own inline script. No network access.
 pub fn render_review_html(
-    _task: &TaskRecord,
-    _steps: &[StepRecord],
-    _decisions: &[DecisionRecord],
-    _check: &CheckReport,
+    task: &TaskRecord,
+    steps: &[StepRecord],
+    decisions: &[DecisionRecord],
+    check: &CheckReport,
 ) -> Result<String> {
-    Ok(String::new())
+    let data = serde_json::json!({
+        "task": task,
+        "steps": steps,
+        "decisions": decisions,
+        "check": check,
+    });
+    let json =
+        serde_json::to_string(&data).map_err(|e| Error::Runtime(format!("review data: {e}")))?;
+    Ok(TEMPLATE.replace("__OHARA_DATA__", &script_safe(&json)))
 }
 
 /// Write the page to `path`.

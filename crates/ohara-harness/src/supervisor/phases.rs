@@ -4,11 +4,12 @@ use chrono::Utc;
 use ohara_core::task::{CostCents, Role, RuntimeName, StepRecord, StepState};
 
 use super::clock::DEADLINE;
+use super::deliver::LAST_CHECK;
 use super::isolation::Baseline;
 use super::resume::BASELINE_FILE;
 use super::{blocking, prompt, unwind, End, Next, Phase, Run, Supervisor};
 use crate::agent::{AgentRequest, AgentStatus};
-use crate::contract::check::check;
+use crate::contract::check::{check, CheckReport};
 use crate::decisions::{settle_round, Settlement};
 use crate::error::Result;
 use crate::git::Git;
@@ -320,6 +321,7 @@ impl Supervisor {
         if restored {
             tracing::warn!(task = %run.id, round, "contract scripts changed git metadata (config/exclude); restored it");
         }
+        persist_check(&run.task_dir, &report);
         let task = self.task(&run.id).await?;
         let runtime = run
             .builder
@@ -364,5 +366,15 @@ impl Supervisor {
         run.last_check = Some(report);
         run.next_round();
         Ok(Next::To(Phase::Build))
+    }
+}
+
+/// Save the newest check report; best effort (it only feeds reports).
+fn persist_check(task_dir: &std::path::Path, report: &CheckReport) {
+    let saved = serde_json::to_string_pretty(report)
+        .map_err(std::io::Error::other)
+        .and_then(|json| std::fs::write(task_dir.join(LAST_CHECK), json));
+    if let Err(e) = saved {
+        tracing::warn!(error = %e, "could not save the check report");
     }
 }

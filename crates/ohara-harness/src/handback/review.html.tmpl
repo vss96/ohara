@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ohara task review</title>
+<style>
+:root {
+  --bg: #ffffff; --fg: #1b1f24; --muted: #5b6570; --card: #f4f6f8; --line: #d7dde3;
+  --good: #1a7f37; --bad: #b42318; --warn: #9a6700; --accent: #0b5cad;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1419; --fg: #e6eaee; --muted: #9aa5b1; --card: #1a2028; --line: #2d3742;
+    --good: #56d364; --bad: #ff7b72; --warn: #e3b341; --accent: #79b8ff;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; max-width: 56rem; padding: 1.5rem 1rem 4rem;
+  background: var(--bg); color: var(--fg);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; border-bottom: 1px solid var(--line); padding-bottom: .25rem; }
+.muted { color: var(--muted); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: .75rem 1rem; margin: .5rem 0; }
+.tag { display: inline-block; font-size: .75rem; padding: 0 .5rem; border-radius: 999px; border: 1px solid var(--line); margin-right: .4rem; }
+.high { color: var(--bad); } .medium { color: var(--warn); } .low { color: var(--muted); }
+.ok { color: var(--good); } .fail { color: var(--bad); }
+code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .85em; }
+dl { margin: .25rem 0; display: grid; grid-template-columns: max-content 1fr; gap: .1rem 1rem; }
+dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script id="data" type="application/json">__OHARA_DATA__</script>
+<script>
+(function () {
+  var data = JSON.parse(document.getElementById("data").textContent);
+  var app = document.getElementById("app");
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  function add(parent) {
+    for (var i = 1; i < arguments.length; i++) parent.appendChild(arguments[i]);
+    return parent;
+  }
+  var rank = { high: 0, medium: 1, low: 2 };
+  var t = data.task;
+  add(app, el("h1", "", t.outcome), el("div", "muted", "task " + t.id + " - " + t.state +
+    " - cost " + t.cost_spent + " cents" + (t.cost_ceiling == null ? "" : " of " + t.cost_ceiling)));
+
+  add(app, el("h2", "", "Script results"));
+  if (!data.check.scripts.length) add(app, el("p", "muted", "No check ran."));
+  data.check.scripts.forEach(function (s) {
+    add(app, add(el("div", "card"), el("span", s.passed ? "ok" : "fail", s.passed ? "passed " : "failed "),
+      el("strong", "", s.name), el("span", "muted", s.tests_run == null ? "" : " - " + s.tests_run + " tests")));
+  });
+
+  var children = {};
+  data.decisions.forEach(function (d) {
+    d.parent_ids.forEach(function (p) { children[p] = (children[p] || 0) + 1; });
+  });
+  var settled = data.decisions.filter(function (d) { return d.state === "settled"; });
+  settled.sort(function (a, b) {
+    return rank[a.cost_if_wrong] - rank[b.cost_if_wrong] || (children[b.id] || 0) - (children[a.id] || 0);
+  });
+  add(app, el("h2", "", "Decisions (" + settled.length + ")"),
+    el("p", "muted", "Rule on them with: ohara task review " + t.id));
+  settled.forEach(function (d) {
+    var c = el("div", "card");
+    add(c, el("span", "tag " + d.cost_if_wrong, d.cost_if_wrong + " cost if wrong"),
+      el("strong", "", d.question));
+    var dl = el("dl");
+    add(dl, el("dt", "", "chosen"), el("dd", "", d.chosen));
+    if (d.runner_up) add(dl, el("dt", "", "runner-up"), el("dd", "", d.runner_up));
+    add(dl, el("dt", "", "options"), el("dd", "", d.options.join(" / ")));
+    d.assumptions.forEach(function (a) { add(dl, el("dt", "", "assumes"), el("dd", "", a.text)); });
+    if (children[d.id]) add(dl, el("dt", "", "later decisions"), el("dd", "", children[d.id] + " build on this"));
+    if (d.human_verdict) add(dl, el("dt", "", "your verdict"),
+      el("dd", "", d.human_verdict + (d.verdict_note ? ": " + d.verdict_note : "")));
+    add(c, dl);
+    add(app, c);
+  });
+
+  var rejected = data.decisions.filter(function (d) { return d.state === "rejected"; });
+  if (rejected.length) {
+    add(app, el("h2", "", "Rejected decisions (" + rejected.length + ")"));
+    rejected.forEach(function (d) {
+      add(app, add(el("div", "card"), el("strong", "", d.question),
+        el("div", "muted", d.rejected_reason || "no reason recorded")));
+    });
+  }
+
+  var moved = data.steps.filter(function (s) { return s.failover_from; });
+  if (moved.length) {
+    add(app, el("h2", "", "Failovers"));
+    moved.forEach(function (s) {
+      add(app, el("div", "card", "round " + s.round + " step " + s.seq + " (" + s.role + "): " +
+        s.failover_from + " -> " + s.runtime));
+    });
+  }
+
+  add(app, el("h2", "", "Steps (" + data.steps.length + ")"));
+  data.steps.forEach(function (s) {
+    add(app, add(el("div", "card"), el("span", "tag", "round " + s.round), el("strong", "", s.role),
+      el("span", "muted", " " + s.runtime + " - " + s.state + (s.summary ? " - " + s.summary : ""))));
+  });
+})();
+</script>
+</body>
+</html>
