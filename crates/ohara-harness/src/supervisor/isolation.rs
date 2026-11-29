@@ -27,7 +27,32 @@ pub(crate) struct Baseline {
     #[serde(default)]
     config: Vec<(PathBuf, Option<Vec<Entry>>)>,
     /// Ignored paths that already existed: files, plus directories as `dir/`.
+    /// Written as bytes; a baseline saved before that (paths as strings)
+    /// still loads.
+    #[serde(deserialize_with = "ignored_any_format")]
     ignored: BTreeSet<Vec<u8>>,
+}
+
+/// One saved ignored path: raw bytes now, a string in older baselines.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedIgnored {
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+fn ignored_any_format<'de, D>(d: D) -> std::result::Result<BTreeSet<Vec<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved = Vec::<SavedIgnored>::deserialize(d)?;
+    Ok(saved
+        .into_iter()
+        .map(|p| match p {
+            SavedIgnored::Bytes(b) => b,
+            SavedIgnored::Text(t) => t.into_bytes(),
+        })
+        .collect())
 }
 
 fn read_opt(path: &Path) -> Result<Option<Vec<u8>>> {
