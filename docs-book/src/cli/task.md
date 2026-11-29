@@ -198,10 +198,10 @@ can be resumed at once.
 
 ### Phase 1 limitations
 
-- Ignored files are tracked per path as `git ls-files --directory` reports
-  them, so new files inside a directory that was already ignored before
-  the round (and anything under the kept caches `target/`,
-  `node_modules/`, `.venv/`) are not removed before the check.
+- Anything under the kept caches `target/`, `node_modules/` and `.venv/`
+  survives into the check; other ignored files the builder created are
+  removed, including new files inside directories that were already
+  ignored.
 - After Ctrl-C, a heartbeat write already in flight can land just after
   the supervisor clears it; `resume` may then refuse the task for up to
   60 seconds.
