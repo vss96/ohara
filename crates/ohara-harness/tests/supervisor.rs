@@ -1437,3 +1437,54 @@ async fn cost_ceiling_is_checked_after_each_step_not_only_between_phases() {
     assert_eq!(t.detail.as_deref(), Some("cost ceiling"));
     assert_eq!(t.cost_spent, CostCents(100));
 }
+
+// ------------------------------------------- recheck isolation (N3)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_recheck_runs_under_a_fresh_round_baseline() {
+    let cmd =
+        "test -f done.txt && echo junk > build.log && git config core.fsmonitor /tmp/evil-monitor";
+    let script = Script {
+        run: vec!["sh".into(), "-c".into(), cmd.into()],
+        ..done_check()
+    };
+    let fx = setup(script, far(), None).await;
+    let id = fx.task.id;
+    // A crash between Commit and CheckContract, as in the M2 test.
+    std::fs::write(fx.worktree.join("done.txt"), "x\n").unwrap();
+    let sha = fx.git().commit_all("ohara: round 1").unwrap();
+    fx.store.edit_task(&id, |t| t.round = 1);
+    fx.store.propose(&id, "keep it simple?");
+    fx.store
+        .record_step(&StepRecord {
+            task_id: id,
+            round: 1,
+            seq: 0,
+            role: Role::Builder,
+            runtime: RuntimeName("scripted".into()),
+            model: None,
+            state: StepState::Passed,
+            started_at: Utc::now(),
+            finished_at: Some(Utc::now()),
+            head_sha: Some(sha),
+            cost: None,
+            failover_from: None,
+            transcript: fx.worktree.join("../t.log"),
+            summary: None,
+        })
+        .await
+        .unwrap();
+    let rt = Scripted::new(move |_, _| Box::pin(async { done(None) }));
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(
+        config_get(&fx.worktree, "core.fsmonitor"),
+        None,
+        "the key the recheck planted is restored"
+    );
+    assert!(
+        !fx.worktree.join("build.log").exists(),
+        "the ignored file the recheck planted is removed at hand-back"
+    );
+}
