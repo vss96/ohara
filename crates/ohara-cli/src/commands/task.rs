@@ -25,6 +25,8 @@ pub mod approve;
 pub mod clock;
 /// `ohara task "<outcome>"`.
 pub mod create;
+/// `ohara task review`.
+pub mod review;
 /// Foreground supervision, `stop` and `resume`.
 pub mod supervise;
 /// `ohara task list` / `show`.

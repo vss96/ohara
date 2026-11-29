@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, CreateOpts};
+use ohara_cli::commands::task::review::{apply_json, review_interactive};
 use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise, supervise_until};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
@@ -1072,5 +1073,176 @@ fn task_for_view() -> TaskRecord {
         finished_at: None,
         detail: None,
         push: false,
+    }
+}
+
+mod review {
+    use super::*;
+    use ohara_core::task::decision::{CostIfWrong, DecisionId, DecisionState, Evidence, Verdict};
+
+    fn decision(
+        task: &TaskRecord,
+        q: &str,
+        cost: CostIfWrong,
+        state: DecisionState,
+    ) -> DecisionRecord {
+        DecisionRecord {
+            id: DecisionId::new(),
+            task_id: task.id,
+            round: 1,
+            parent_ids: Vec::new(),
+            question: q.into(),
+            options: vec!["a".into(), "b".into()],
+            chosen: "a".into(),
+            runner_up: None,
+            assumptions: Vec::new(),
+            cost_if_wrong: cost,
+            checkpoint_sha: None,
+            evidence: Evidence {
+                script_results: Vec::new(),
+                runtime: None,
+            },
+            state,
+            rejected_reason: None,
+            human_verdict: None,
+            verdict_note: None,
+        }
+    }
+
+    async fn task_with(env: &Env, ds: &[&DecisionRecord]) -> TaskRecord {
+        let t = create(
+            &env.store,
+            &env.runner,
+            opts(env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        for d in ds {
+            let mut d = (*d).clone();
+            d.task_id = t.id;
+            env.store.put_decision(&d).await.unwrap();
+        }
+        t
+    }
+
+    async fn reload(env: &Env, t: &TaskRecord, d: &DecisionRecord) -> DecisionRecord {
+        env.store
+            .list_decisions(&t.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == d.id)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_json_applies_verdicts() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = TaskRecord::clone(
+            &create(
+                &env.store,
+                &env.runner,
+                opts(&env, Budget::For(Duration::hours(1))),
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        let a = decision(&t0, "a?", CostIfWrong::High, DecisionState::Settled);
+        let b = decision(&t0, "b?", CostIfWrong::Low, DecisionState::Settled);
+        let t = task_with(&env, &[&a, &b]).await;
+        let json = format!(
+            r#"[{{"decision_id":"{}","verdict":"overturned","note":"wrong store"}},{{"decision_id":"{}","verdict":"upheld"}}]"#,
+            a.id.0, b.id.0
+        );
+        let n = apply_json(&env.store, &t.id, &json).await.unwrap();
+        assert_eq!(n, 2);
+        let a2 = reload(&env, &t, &a).await;
+        assert_eq!(a2.human_verdict, Some(Verdict::Overturned));
+        assert_eq!(a2.verdict_note.as_deref(), Some("wrong store"));
+        assert_eq!(
+            reload(&env, &t, &b).await.human_verdict,
+            Some(Verdict::Upheld)
+        );
+    }
+
+    #[tokio::test]
+    async fn review_json_rejects_unknown_ids_and_verdicts_without_writing() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let a = decision(&t0, "a?", CostIfWrong::High, DecisionState::Settled);
+        let rejected = decision(&t0, "r?", CostIfWrong::Low, DecisionState::Rejected);
+        let t = task_with(&env, &[&a, &rejected]).await;
+        let good = format!(r#"{{"decision_id":"{}","verdict":"upheld"}}"#, a.id.0);
+        for bad in [
+            format!(
+                r#"{{"decision_id":"{}","verdict":"upheld"}}"#,
+                DecisionId::new().0
+            ),
+            format!(
+                r#"{{"decision_id":"{}","verdict":"upheld"}}"#,
+                rejected.id.0
+            ),
+            format!(r#"{{"decision_id":"{}","verdict":"maybe"}}"#, a.id.0),
+            format!(
+                r#"{{"decision_id":"{}","verdict":"upheld","extra":1}}"#,
+                a.id.0
+            ),
+        ] {
+            let err = apply_json(&env.store, &t.id, &format!("[{good},{bad}]")).await;
+            assert!(err.is_err(), "{bad}");
+        }
+        assert_eq!(
+            reload(&env, &t, &a).await.human_verdict,
+            None,
+            "all or nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_prompts_most_consequential_first() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let low = decision(&t0, "low-q", CostIfWrong::Low, DecisionState::Settled);
+        let high = decision(&t0, "high-q", CostIfWrong::High, DecisionState::Settled);
+        let t = task_with(&env, &[&low, &high]).await;
+        let mut answers = vec!["o", "Why not", "s"].into_iter();
+        let mut asked = Vec::new();
+        let mut ask = |q: &str| -> anyhow::Result<String> {
+            asked.push(q.to_string());
+            Ok(answers.next().unwrap_or("").to_string())
+        };
+        let mut out = Vec::new();
+        let n = review_interactive(&env.store, &t.id, &mut out, &mut ask)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.find("high-q").unwrap() < shown.find("low-q").unwrap(),
+            "{shown}"
+        );
+        let h = reload(&env, &t, &high).await;
+        assert_eq!(h.human_verdict, Some(Verdict::Overturned));
+        assert_eq!(h.verdict_note.as_deref(), Some("Why not"));
+        assert_eq!(reload(&env, &t, &low).await.human_verdict, None, "skipped");
     }
 }
