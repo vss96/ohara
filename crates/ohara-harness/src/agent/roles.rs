@@ -8,13 +8,15 @@ use chrono::Utc;
 use ohara_core::task::{Role, RuntimeName, StepRecord, StepState, TaskStore};
 
 use super::{AgentOutcome, AgentRequest, AgentRuntime, AgentStatus};
-use crate::config::{HarnessConfig, RuntimeSpec};
+use crate::config::{HarnessConfig, RoleMap, RuntimeSpec};
 use crate::error::{Error, Result};
 
 /// Runs a role's runtimes in configured order, failing over on
 /// `RateLimited`, `AuthFailed` and `Crashed`.
 pub struct RoleRunner {
     runtimes: BTreeMap<Role, Vec<Arc<dyn AgentRuntime>>>,
+    /// Every configured runtime, so [`RoleRunner::with_roles`] can re-assign.
+    by_name: BTreeMap<RuntimeName, Arc<dyn AgentRuntime>>,
 }
 
 fn step_state(status: AgentStatus) -> StepState {
@@ -42,23 +44,42 @@ fn should_fail_over(status: AgentStatus) -> bool {
 }
 
 impl RoleRunner {
-    /// Build a runner, resolving each role's runtimes through `factory`.
+    /// Build a runner, resolving each configured runtime through `factory`.
     pub fn new(
         config: &HarnessConfig,
         factory: impl Fn(&RuntimeName, &RuntimeSpec) -> Arc<dyn AgentRuntime>,
     ) -> Result<Self> {
-        let mut runtimes = BTreeMap::new();
-        for (role, names) in &config.roles.0 {
+        let by_name: BTreeMap<RuntimeName, Arc<dyn AgentRuntime>> = config
+            .runtimes
+            .iter()
+            .map(|(n, spec)| (n.clone(), factory(n, spec)))
+            .collect();
+        let runner = Self {
+            runtimes: BTreeMap::new(),
+            by_name,
+        };
+        runner.with_roles(&config.roles)
+    }
+
+    /// A runner with the same runtimes where each role in `roles` is
+    /// re-assigned to the listed runtimes (a workflow's per-role override);
+    /// other roles keep their assignment.
+    pub fn with_roles(&self, roles: &RoleMap) -> Result<Self> {
+        let mut runtimes = self.runtimes.clone();
+        for (role, names) in &roles.0 {
             let mut built = Vec::with_capacity(names.len());
             for n in names {
-                let spec = config.runtimes.get(n).ok_or_else(|| {
+                let rt = self.by_name.get(n).ok_or_else(|| {
                     Error::Config(format!("role {role:?} names unknown runtime {}", n.0))
                 })?;
-                built.push(factory(n, spec));
+                built.push(rt.clone());
             }
             runtimes.insert(*role, built);
         }
-        Ok(Self { runtimes })
+        Ok(Self {
+            runtimes,
+            by_name: self.by_name.clone(),
+        })
     }
 
     /// Try each runtime for `role` in order. Each attempt is recorded as its
@@ -294,6 +315,31 @@ mod tests {
         })
         .unwrap();
         (r, fakes)
+    }
+
+    #[tokio::test]
+    async fn with_roles_reassigns_only_the_named_roles() {
+        let (r, fakes) = runner(vec![
+            ("claude", vec![outcome(AgentStatus::Completed)]),
+            ("codex", vec![outcome(AgentStatus::Completed)]),
+        ]);
+        let over = RoleMap(BTreeMap::from([(Role::Contract, vec![name("codex")])]));
+        let r = r.with_roles(&over).unwrap();
+        let store = MemStore::default();
+        let mut contract_step = step();
+        contract_step.role = Role::Contract;
+        r.run(Role::Contract, request(), contract_step, &store, || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(fakes[1].calls().len(), 1, "override picks codex");
+        assert!(fakes[0].calls().is_empty());
+        r.run(Role::Builder, request(), step(), &store, || Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(fakes[0].calls().len(), 1, "builder keeps claude");
+
+        let ghost = RoleMap(BTreeMap::from([(Role::Judge, vec![name("ghost")])]));
+        assert!(r.with_roles(&ghost).is_err());
     }
 
     #[tokio::test]
