@@ -72,34 +72,52 @@ starting from the last checkpoint on the task branch:
    each failing script's log, 40 lines each) and the decisions settled so
    far, and is asked to record each choice the contract did not force with
    `propose_decision`.
-2. **Guard.** Changes to protected paths or the contract, or weakened tests,
-   discard the round: the worktree is reset to the checkpoint and the
-   round's decisions are rejected (`guard: …`).
+2. **Guard.** Changes to protected paths or the contract, weakened tests,
+   or changes to git metadata (`info/exclude`, the repository `config`,
+   the worktree's `config.worktree`) discard the round: the metadata is
+   restored, the worktree is reset to the checkpoint and the round's
+   decisions are rejected (`guard: …`).
 3. **Commit.** The work becomes the checkpoint commit `ohara: round <n>`.
    A worktree that is not clean afterwards, or files hidden from git with
    `skip-worktree`/`assume-unchanged`, also discard the round.
-4. **Check.** The contract's scripts run against the checkpoint and the
+4. **Check.** Ignored files the builder created are removed first (caches
+   under `target/`, `node_modules/` and `.venv/` are kept), so the check
+   sees the checkpoint. The contract's scripts then run against it and the
    round's decisions are settled with their results. When every script
    passes the task `succeeded`; otherwise the next round starts.
 
 The task ends `timed_out` when its deadline passes (detail `deadline`; a
-builder still running then is killed) or when reported agent cost reaches
-the contract's cost ceiling (detail `cost ceiling`). Either way the branch
-is left at the last checkpoint and any unfinished round is discarded.
+builder still running then is killed, with every process it started) or
+when reported agent cost reaches the cost ceiling, the tighter of the
+task's and the contract's (detail `cost ceiling`). Either way the branch is
+left at the last checkpoint and any unfinished round is discarded. A check
+that cannot run, or a frozen contract that no longer matches its approved
+hash, ends the task `aborted` with the reason in its detail.
 
-The supervisor writes a heartbeat every 10 seconds while it runs.
+The supervisor writes a heartbeat every 10 seconds while it runs and clears
+it when it hands back.
 
 ## Stop and resume
 
 `ohara task stop <ID>` marks the task `stopped`. A running supervisor
 notices between phases, discards the unfinished round and hands back at
-the last checkpoint.
+the last checkpoint. Ctrl-C in the foreground supervisor stops the task at
+once: the builder and every process it started are killed and the task is
+marked `stopped` (detail `interrupted`).
+
+> **Phase 1 limitation:** if `ohara` itself is killed with SIGKILL (or
+> crashes hard), it cannot clean up, and an agent it started may keep
+> running as an orphan. The task then shows `interrupted` after 60 seconds;
+> check for leftover agent processes before resuming.
 
 `ohara task resume <ID>` continues an `interrupted` task (its supervisor
 died) or a `stopped` one whose deadline has not passed. It resets the
 worktree to the newest checkpoint, marks steps the dead supervisor left
 running as aborted, and starts a new round; completed rounds are never
-re-run. It refuses a task whose supervisor is still heartbeating.
+re-run. It refuses any task, stopped or not, whose heartbeat is younger
+than 60 seconds: a stopped supervisor may still be finishing a build. A
+supervisor that handed back cleanly has cleared its heartbeat, so its task
+can be resumed at once.
 
 ## List and show
 
