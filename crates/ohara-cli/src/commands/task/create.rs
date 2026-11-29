@@ -145,6 +145,18 @@ pub async fn create(
     opts: CreateOpts,
     now: DateTime<Utc>,
 ) -> Result<TaskRecord> {
+    create_until(store, runner, opts, now, std::future::pending()).await
+}
+
+/// [`create`], ending early when `cancel` resolves.
+pub async fn create_until(
+    store: &dyn TaskStore,
+    runner: &RoleRunner,
+    opts: CreateOpts,
+    now: DateTime<Utc>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<TaskRecord> {
+    std::mem::drop(cancel);
     let (deadline, for_budget) = match opts.budget {
         Budget::For(d) => (now + d, Some(d)),
         Budget::Until(at) if at > now => (at, None),

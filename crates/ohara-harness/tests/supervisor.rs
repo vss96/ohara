@@ -1275,3 +1275,19 @@ async fn execution_relevant_config_is_reverted_and_the_rest_kept() {
         "the unrelated key is not reverted"
     );
 }
+
+// -------------------------------------------------- lifecycle (I3)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_task_without_a_frozen_contract_is_aborted_not_stuck() {
+    let fx = setup(done_check(), far(), None).await;
+    fx.store.edit_task(&fx.task.id, |t| t.contract_hash = None);
+    let rt = Scripted::new(move |_, _| Box::pin(async { done(None) }));
+    let state = fx.supervisor(rt.clone()).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Aborted);
+    assert!(rt.calls().is_empty(), "no agent ran");
+    let t = fx.store.task(&fx.task.id);
+    assert_eq!(t.heartbeat_at, None);
+    assert!(t.detail.unwrap_or_default().contains("frozen contract"));
+}
