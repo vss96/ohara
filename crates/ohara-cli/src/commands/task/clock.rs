@@ -108,6 +108,14 @@ mod tests {
     }
 
     #[test]
+    fn huge_duration_is_an_error_not_a_panic() {
+        for huge in ["999999999999d", "99999999999999999999s", "9223372036854775807h"] {
+            assert!(parse_duration(huge).is_err(), "{huge}");
+        }
+        assert!(parse_duration("9223372036854775807d1d").is_err());
+    }
+
+    #[test]
     fn hh_mm_in_the_past_or_malformed_errors() {
         assert!(parse_until("25:99", Utc::now()).is_err());
         let far = Utc::now() + Duration::days(2);
