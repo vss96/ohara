@@ -88,6 +88,14 @@ pub struct Contract {
     /// Paths agents may never change. The contract itself is implicitly protected.
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    /// Build manifests and lockfiles the builder may change after all
+    /// (globs, like `protected_paths`: `Cargo.toml` is the root manifest
+    /// only, `**/Cargo.toml` every one). Set only by the user at approval
+    /// (`ohara task approve --edit`): it is cleared from every draft, and it
+    /// is frozen with the rest of the contract. Never serialised when empty,
+    /// so contracts without it keep their hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_manifest_edits: Vec<String>,
     /// Deadline and cost limits.
     pub budget: Budget,
     /// Scripts that must pass.
@@ -105,6 +113,20 @@ pub(crate) fn normalize_glob(g: &str) -> String {
     g.trim_end_matches('/').to_string()
 }
 
+/// A path glob from a contract (`what` names the field in errors): not
+/// empty, not the whole tree, and valid.
+fn check_glob(what: &str, g: &str) -> Result<()> {
+    let n = normalize_glob(g);
+    if n.is_empty() || n == "." {
+        return Err(Error::Contract(format!(
+            "invalid contract: {what} {g:?} is empty or matches everything"
+        )));
+    }
+    globset::Glob::new(&n)
+        .map_err(|e| Error::Contract(format!("invalid contract: {what} {g:?}: {e}")))?;
+    Ok(())
+}
+
 impl Contract {
     /// Parse a `contract.toml` document.
     pub fn parse(s: &str) -> Result<Self> {
@@ -117,15 +139,15 @@ impl Contract {
             )));
         }
         for g in &c.protected_paths {
-            let n = normalize_glob(g);
-            if n.is_empty() || n == "." {
+            check_glob("protected path", g)?;
+        }
+        for g in &c.allow_manifest_edits {
+            check_glob("allow_manifest_edits entry", g)?;
+            if matches!(normalize_glob(g).as_str(), "*" | "**") {
                 return Err(Error::Contract(format!(
-                    "invalid contract: protected path {g:?} is empty or matches everything"
+                    "invalid contract: allow_manifest_edits entry {g:?} matches everything; name the manifests"
                 )));
             }
-            globset::Glob::new(&n).map_err(|e| {
-                Error::Contract(format!("invalid contract: protected path {g:?}: {e}"))
-            })?;
         }
         Ok(c)
     }
@@ -162,6 +184,31 @@ criterion = "documented"
 pass_mark = 7
 scale_max = 10
 "#;
+
+    #[test]
+    fn manifest_opt_out_is_omitted_when_empty_and_kept_when_set() {
+        let c = Contract::parse(SAMPLE).unwrap();
+        assert!(
+            !c.to_toml().contains("allow_manifest_edits"),
+            "hash unchanged"
+        );
+        let with = SAMPLE.replace(
+            "protected_paths = [\"Cargo.lock\"]",
+            "protected_paths = [\"Cargo.lock\"]\nallow_manifest_edits = [\"Cargo.toml\"]",
+        );
+        let c2 = Contract::parse(&with).unwrap();
+        assert_eq!(c2.allow_manifest_edits, ["Cargo.toml"]);
+        assert_eq!(Contract::parse(&c2.to_toml()).unwrap(), c2);
+        assert_ne!(c2.hash(), c.hash());
+        let bad = SAMPLE.replace(
+            "protected_paths = [\"Cargo.lock\"]",
+            "protected_paths = [\"Cargo.lock\"]\nallow_manifest_edits = [\"**\"]",
+        );
+        assert!(
+            Contract::parse(&bad).is_err(),
+            "an opt-out of everything is refused"
+        );
+    }
 
     #[test]
     fn contract_hash_is_stable_across_reparse() {

@@ -175,8 +175,16 @@ pub async fn regenerate_reports(store: &dyn TaskStore, id: &TaskId) -> Result<()
     let decisions = store.list_decisions(id).await?;
     let rubrics = rubrics_of(&task).await;
     let dir = super::task_dir(id)?;
+    // Which runtimes report no cost comes from their configured kind.
+    let costless = match ohara_harness::config::HarnessConfig::load_default() {
+        Ok(config) => config.costless_runtimes(),
+        Err(e) => {
+            tracing::warn!(task = %id, error = %e, "config unreadable; the summary lists no unknown-cost runtimes");
+            Default::default()
+        }
+    };
     ohara_harness::handback::reports::regenerate_reports(
-        &dir, &task, &steps, &decisions, &rubrics,
+        &dir, &task, &steps, &decisions, &rubrics, &costless,
     )?;
     Ok(())
 }

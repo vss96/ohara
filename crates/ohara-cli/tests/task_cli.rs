@@ -13,10 +13,12 @@ use ohara_cli::commands::task::clock::{parse_cost, parse_duration, parse_until, 
 use ohara_cli::commands::task::create::{create, create_until, CreateOpts};
 use ohara_cli::commands::task::review::{apply_json, regenerate_reports, review_interactive};
 use ohara_cli::commands::task::supervise::{
-    prepare_resume, stop, stop_message, supervise, supervise_until,
+    prepare_resume, stop, stop_and_hand_back, stop_message, supervise, supervise_until,
 };
 use ohara_cli::commands::task::view::{render_list, render_task};
-use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
+use ohara_cli::commands::task::{
+    create_flow, resolve_budget, Args as TaskArgs, Interrupted, TaskCmd,
+};
 use ohara_core::task::decision::DecisionRecord;
 use ohara_core::task::{
     CostCents, RuntimeName, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
@@ -1495,8 +1497,8 @@ fn stop_message_says_whether_a_supervisor_will_hand_back() {
         ..live.clone()
     };
     let msg = stop_message(&dead, now);
-    assert!(msg.contains("no supervisor is running"), "{msg}");
-    assert!(msg.contains("ohara task resume"), "{msg}");
+    assert!(msg.contains("handed back here"), "{msg}");
+    assert!(!msg.contains("ohara task resume"), "{msg}");
     let draft = TaskRecord {
         state: TaskState::AwaitingApproval,
         contract_hash: None,
@@ -1645,4 +1647,109 @@ async fn approve_protects_the_files_the_scripts_run() {
         frozen.protected_paths
     );
     assert!(!frozen.protected_paths.iter().any(|p| p == "out.txt"));
+}
+
+// ------------------------------------------- interrupted prompt (N1)
+
+#[tokio::test]
+async fn an_interrupted_approval_prompt_leaves_the_task_awaiting_approval() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let mut out = Vec::new();
+    let args = parse_task(&[
+        "add a retry helper",
+        "--for",
+        "1h",
+        "--repo",
+        env.repo.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    let mut interrupted = |_: &str| -> anyhow::Result<String> { Err(Interrupted.into()) };
+    let err = create_flow(
+        &env.store,
+        &env.runner,
+        args,
+        Utc::now(),
+        &mut out,
+        &mut interrupted,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ohara task approve"), "{err}");
+    let tasks = env.store.list_tasks().await.unwrap();
+    let t = tasks.last().unwrap();
+    assert_eq!(t.state, TaskState::AwaitingApproval);
+    let detail = t.detail.clone().unwrap_or_default();
+    assert!(detail.contains("approval prompt interrupted"), "{detail}");
+    let (budget, _) = ohara_cli::commands::task::clock::split_detail(Some(&detail));
+    assert_eq!(
+        budget,
+        Some(Duration::hours(1)),
+        "the --for budget survives"
+    );
+}
+
+// ------------------------------------------- stop hands back (N2)
+
+/// A runner whose contract and builder roles both use one fake with no
+/// scripted outcomes, so every agent call is visible in its `calls()`.
+fn watching_runner() -> (RoleRunner, Arc<FakeRuntime>) {
+    let name = RuntimeName("watch".into());
+    let spec = RuntimeSpec {
+        kind: RuntimeKind::Fake,
+        model: None,
+        command: None,
+        prompt: None,
+        done: None,
+    };
+    let roles = [
+        ohara_core::task::Role::Contract,
+        ohara_core::task::Role::Builder,
+    ]
+    .into_iter()
+    .map(|r| (r, vec![name.clone()]))
+    .collect();
+    let cfg = HarnessConfig {
+        runtimes: BTreeMap::from([(name.clone(), spec)]),
+        roles: RoleMap(roles),
+    };
+    let fake = Arc::new(FakeRuntime::new(name, vec![]));
+    let handle = fake.clone();
+    let runner = RoleRunner::new(&cfg, move |_, _| fake.clone()).unwrap();
+    (runner, handle)
+}
+
+#[tokio::test]
+async fn stop_with_no_supervisor_hands_back_without_running_an_agent() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    // Two minutes without a heartbeat: nobody supervises it.
+    let later = now + Duration::seconds(120);
+    let (runner, fake) = watching_runner();
+    let store = Arc::new(SqliteTaskStore::open_default().await.unwrap());
+    let mut out = Vec::new();
+    let done = stop_and_hand_back(store.clone(), runner, &t.id, later, &mut out)
+        .await
+        .unwrap();
+    assert_eq!(done.state, TaskState::Stopped);
+    assert!(fake.calls().is_empty(), "no agent may run");
+    let dir = ohara_core::paths::ohara_home()
+        .unwrap()
+        .join("tasks")
+        .join(t.id.to_string());
+    assert!(
+        dir.join("summary.md").exists(),
+        "hand-back wrote its reports"
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("handed back here"), "{text}");
+
+    let (runner, _) = watching_runner();
+    let err = stop_and_hand_back(store, runner, &t.id, later, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already stopped"), "{err}");
 }

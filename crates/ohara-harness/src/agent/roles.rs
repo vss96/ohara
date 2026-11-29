@@ -1,5 +1,6 @@
 //! `RoleRunner`: run a role's configured runtimes in order with failover.
 
+use crate::handback::summary::Costless;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +18,8 @@ pub struct RoleRunner {
     runtimes: BTreeMap<Role, Vec<Arc<dyn AgentRuntime>>>,
     /// Every configured runtime, so [`RoleRunner::with_roles`] can re-assign.
     by_name: BTreeMap<RuntimeName, Arc<dyn AgentRuntime>>,
+    /// The configured runtimes whose kind reports no cost.
+    costless: Costless,
 }
 
 fn step_state(status: AgentStatus) -> StepState {
@@ -57,6 +60,7 @@ impl RoleRunner {
         let runner = Self {
             runtimes: BTreeMap::new(),
             by_name,
+            costless: config.costless_runtimes(),
         };
         runner.with_roles(&config.roles)
     }
@@ -79,7 +83,13 @@ impl RoleRunner {
         Ok(Self {
             runtimes,
             by_name: self.by_name.clone(),
+            costless: self.costless.clone(),
         })
+    }
+
+    /// The configured runtimes whose kind reports no cost.
+    pub fn costless(&self) -> &Costless {
+        &self.costless
     }
 
     /// Try each runtime for `role` in order. Each attempt is recorded as its

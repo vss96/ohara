@@ -80,8 +80,9 @@ pub enum TaskCmd {
         #[arg(long)]
         edit: bool,
     },
-    /// Stop a task; a running supervisor hands back at the last checkpoint
-    /// (an interrupted one hands back on `resume`).
+    /// Stop a task and hand back its last checkpoint: a running supervisor
+    /// does it; for an interrupted task `stop` does it itself, running no
+    /// agent.
     Stop {
         /// Task id.
         id: String,
@@ -170,15 +171,49 @@ pub fn resolve_budget(args: &Args, now: chrono::DateTime<Utc>) -> Result<Budget>
 /// Asks the user a question and returns the lowercased answer.
 pub type Ask<'a> = dyn FnMut(&str) -> Result<String> + 'a;
 
-fn stdin_ask(question: &str) -> Result<String> {
-    print!("{question} ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
-    Ok(line.trim().to_lowercase())
+/// What an [`Ask`] returns when a signal interrupted the prompt.
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted")
+    }
 }
 
-/// Like [`stdin_ask`] but keeps the answer as typed (verdict notes).
+impl std::error::Error for Interrupted {}
+
+/// Ask `question` on stdin (answer trimmed and lowercased), in a way that
+/// a SIGINT, SIGTERM or SIGHUP interrupts.
+///
+/// Drafting registered tokio handlers for these signals, and tokio never
+/// restores their default action, so a plain blocking read would ignore
+/// them. The line is read on its own thread while a task waits for a
+/// signal; whichever comes first answers. On a signal the reader thread is
+/// left blocked on stdin and ends with the process.
+fn signal_ask(question: &str) -> Result<String> {
+    print!("{question} ");
+    std::io::stdout().flush()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = tx.clone();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::stdin().lock().read_line(&mut line).map(|_| line);
+        let _ = reader.send(Some(read));
+    });
+    let watcher = tokio::spawn(async move {
+        supervise::shutdown().await;
+        let _ = tx.send(None);
+    });
+    let got = rx.recv();
+    watcher.abort();
+    match got {
+        Ok(Some(read)) => Ok(read?.trim().to_lowercase()),
+        _ => Err(Interrupted.into()),
+    }
+}
+
+/// Ask `question` on stdin and keep the answer as typed (verdict notes).
 fn stdin_line(question: &str) -> Result<String> {
     print!("{question} ");
     std::io::stdout().flush()?;
@@ -224,7 +259,19 @@ pub async fn create_flow(
         writeln!(out, "ohara task approve {}", task.id)?;
         return Ok(task);
     }
-    let edit = match ask("Approve? [y/e(dit)/n]")?.as_str() {
+    let answer = match ask("Approve? [y/e(dit)/n]") {
+        Err(e) if e.is::<Interrupted>() => {
+            note_interrupted(store, &task).await?;
+            bail!(
+                "interrupted at the approval prompt; task {} is still awaiting approval: \
+                 ohara task approve {}",
+                task.id,
+                task.id
+            );
+        }
+        other => other?,
+    };
+    let edit = match answer.as_str() {
         "y" => false,
         "e" => true,
         _ => {
@@ -237,6 +284,30 @@ pub async fn create_flow(
         }
     };
     approve_and_report(store, &task.id, edit, out).await
+}
+
+/// Note on an awaiting-approval `task` that its approval prompt was
+/// interrupted, keeping a pending `--for` budget intact.
+async fn note_interrupted(
+    store: &dyn TaskStore,
+    task: &ohara_core::task::TaskRecord,
+) -> Result<()> {
+    const NOTE: &str = "approval prompt interrupted";
+    let (budget, note) = clock::split_detail(task.detail.as_deref());
+    let note = match note {
+        Some(n) => format!("{n}; {NOTE}"),
+        None => NOTE.to_string(),
+    };
+    let detail = match budget {
+        Some(d) => clock::encode_for(d, Some(&note)),
+        None => note,
+    };
+    let mut t = task.clone();
+    t.detail = Some(detail);
+    store
+        .update_task_if(&t, ohara_core::task::TaskState::AwaitingApproval)
+        .await?;
+    Ok(())
 }
 
 async fn approve_and_report(
@@ -287,7 +358,7 @@ pub async fn run(args: Args) -> Result<()> {
         None => {
             let runner = config_runner()?;
             let mut out = std::io::stdout();
-            let t = create_flow(&*store, &runner, args, now, &mut out, &mut stdin_ask).await?;
+            let t = create_flow(&*store, &runner, args, now, &mut out, &mut signal_ask).await?;
             supervise_if_running(store, &t).await
         }
         Some(TaskCmd::Approve { id, edit }) => {
@@ -297,9 +368,8 @@ pub async fn run(args: Args) -> Result<()> {
         }
         Some(TaskCmd::Stop { id }) => {
             let id: TaskId = id.parse()?;
-            let before = get(&store, &id.to_string()).await?;
-            supervise::stop(&*store, &id, now).await?;
-            println!("{}", supervise::stop_message(&before, now));
+            let mut out = std::io::stdout();
+            supervise::stop_and_hand_back(store, config_runner()?, &id, now, &mut out).await?;
             Ok(())
         }
         Some(TaskCmd::Resume { id }) => {

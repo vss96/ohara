@@ -27,7 +27,32 @@ pub(crate) struct Baseline {
     #[serde(default)]
     config: Vec<(PathBuf, Option<Vec<Entry>>)>,
     /// Ignored paths that already existed: files, plus directories as `dir/`.
+    /// Written as bytes; a baseline saved before that (paths as strings)
+    /// still loads.
+    #[serde(deserialize_with = "ignored_any_format")]
     ignored: BTreeSet<Vec<u8>>,
+}
+
+/// One saved ignored path: raw bytes now, a string in older baselines.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedIgnored {
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+fn ignored_any_format<'de, D>(d: D) -> std::result::Result<BTreeSet<Vec<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved = Vec::<SavedIgnored>::deserialize(d)?;
+    Ok(saved
+        .into_iter()
+        .map(|p| match p {
+            SavedIgnored::Bytes(b) => b,
+            SavedIgnored::Text(t) => t.into_bytes(),
+        })
+        .collect())
 }
 
 fn read_opt(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -349,6 +374,24 @@ impl Baseline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_baseline_saved_with_string_ignored_paths_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("round-baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"meta":[["/x/info/exclude",null]],"ignored":["build.log","target/"]}"#,
+        )
+        .unwrap();
+        let base = Baseline::load(&path).unwrap().unwrap();
+        let want: BTreeSet<Vec<u8>> = [b"build.log".to_vec(), b"target/".to_vec()].into();
+        assert_eq!(base.ignored, want);
+        base.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("build.log"), "saved as bytes: {text}");
+        assert_eq!(Baseline::load(&path).unwrap().unwrap().ignored, want);
+    }
 
     #[test]
     fn keep_list_matches_any_component() {

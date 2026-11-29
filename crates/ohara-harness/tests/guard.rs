@@ -467,3 +467,72 @@ fn a_script_name_with_glob_characters_is_protected_literally() {
         vec![Violation::ProtectedPathChanged("check[ab].py".into())]
     );
 }
+
+// ------------------------- manifests: case and JVM/Go/yarn (group D)
+
+#[test]
+fn manifests_match_in_any_case_and_cover_jvm_go_and_yarn() {
+    let c = contract_running(r#"["make", "test"]"#);
+    for path in [
+        "makefile",
+        "Justfile",
+        "sub/PACKAGE.JSON",
+        "build.gradle",
+        "app/build.gradle.kts",
+        "settings.gradle.kts",
+        "gradle.properties",
+        "pom.xml",
+        "svc/go.mod",
+        "go.sum",
+        ".yarnrc.yml",
+        ".pytest.ini",
+    ] {
+        let v = run(&c, &[("src/a.txt", "x\n")], |d| write(d, path, "x\n"));
+        assert_eq!(
+            v,
+            vec![Violation::ProtectedPathChanged(path.into())],
+            "{path}"
+        );
+    }
+}
+
+// ------------------------------------------- manifest opt-out (group D)
+
+#[test]
+fn the_manifest_opt_out_unblocks_only_the_listed_manifests() {
+    let mut c = contract_running(r#"["cargo", "test"]"#);
+    c.allow_manifest_edits = vec!["Cargo.toml".into(), "Cargo.lock".into()];
+    let setup = [
+        ("Cargo.toml", "a\n"),
+        ("Cargo.lock", "a\n"),
+        ("crates/x/Cargo.toml", "a\n"),
+        ("package.json", "a\n"),
+    ];
+    let v = run(&c, &setup, |d| {
+        write(d, "Cargo.toml", "b\n");
+        write(d, "Cargo.lock", "b\n");
+        write(d, "crates/x/Cargo.toml", "b\n");
+        write(d, "package.json", "b\n");
+    });
+    assert_eq!(
+        v,
+        vec![
+            Violation::ProtectedPathChanged("crates/x/Cargo.toml".into()),
+            Violation::ProtectedPathChanged("package.json".into()),
+        ]
+    );
+}
+
+#[test]
+fn the_manifest_opt_out_never_unprotects_a_listed_protected_path() {
+    let mut c = contract_running(r#"["cargo", "test"]"#);
+    c.protected_paths = vec!["Cargo.toml".into()];
+    c.allow_manifest_edits = vec!["Cargo.toml".into()];
+    let v = run(&c, &[("Cargo.toml", "a\n")], |d| {
+        write(d, "Cargo.toml", "b\n")
+    });
+    assert_eq!(
+        v,
+        vec![Violation::ProtectedPathChanged("Cargo.toml".into())]
+    );
+}

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use ohara_core::task::{StateChange, TaskId, TaskRecord, TaskState, TaskStore};
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::git::Git;
-use ohara_harness::supervisor::{Supervisor, HANDBACK_NOTE};
+use ohara_harness::supervisor::{Supervisor, HANDBACK_NOTE, SUMMARY};
 use ohara_harness::workflow::Workflow;
 
 use super::view::heartbeat_is_fresh;
@@ -147,10 +147,18 @@ pub async fn supervise_until(
                 .set_state_if(id, &[TaskState::Running], &change)
                 .await?;
             store.clear_heartbeat(id).await?;
-            writeln!(out, "task {id}: interrupted; stopped")?;
+            writeln!(
+                out,
+                "task {id}: interrupted; stopped (`ohara task stop {id}` hands back its last checkpoint)"
+            )?;
         }
     }
-    let t = get(&*store, id).await?;
+    report(&*store, id, out).await
+}
+
+/// Print where task `id` ended up and what hand-back left for the user.
+async fn report(store: &dyn TaskStore, id: &TaskId, out: &mut dyn Write) -> Result<TaskRecord> {
+    let t = get(store, id).await?;
     let detail = t
         .detail
         .as_deref()
@@ -208,8 +216,58 @@ pub fn stop_message(before: &TaskRecord, now: DateTime<Utc>) -> String {
         );
     }
     format!(
-        "task {id} stopped; no supervisor is running it, so nothing was handed back yet: run `ohara task resume {id}` to hand back its last checkpoint"
+        "task {id} stopped; no supervisor was running it, so its last checkpoint was handed back here"
     )
+}
+
+/// `ohara task stop`: mark the task `Stopped` and make sure it is handed
+/// back. A live supervisor (fresh heartbeat) hands back itself. When none
+/// runs it (it died, or a Ctrl-C ended it before hand-back), the hand-back
+/// happens here: the interrupted round is undone and the last checkpoint
+/// delivered, with no new round and no agent. A `Stopped` task left in that
+/// state (no `summary.md` yet) can be stopped again to retry.
+pub async fn stop_and_hand_back(
+    store: Arc<dyn TaskStore>,
+    runner: RoleRunner,
+    id: &TaskId,
+    now: DateTime<Utc>,
+    out: &mut dyn Write,
+) -> Result<TaskRecord> {
+    let before = get(&*store, id).await?;
+    let handed_back = task_dir(id)?.join(SUMMARY).exists();
+    let retry = before.state == TaskState::Stopped
+        && before.contract_hash.is_some()
+        && !handed_back
+        && !heartbeat_is_fresh(&before, now);
+    let t = match retry {
+        true => before.clone(),
+        false => stop(&*store, id, now).await?,
+    };
+    let supervised = before.state == TaskState::Running && heartbeat_is_fresh(&before, now);
+    if t.contract_hash.is_none() || supervised {
+        writeln!(out, "{}", stop_message(&before, now))?;
+        return Ok(t);
+    }
+    // A supervisor killed outright may have left its agent running in the
+    // worktree; handing back under it would race its edits.
+    let groups = ohara_harness::agent::process::live_agent_groups(&task_dir(id)?);
+    if let Some(pgid) = groups.first() {
+        bail!(
+            "task {id} stopped, but an agent process group from its dead supervisor is still running (pgid {pgid}); \
+             kill it (kill -- -{pgid}), then run `ohara task stop {id}` again to hand back"
+        );
+    }
+    let budget = Workflow::load(&t.workflow)
+        .map(|w| w.diff_budget_lines)
+        .unwrap_or_default();
+    let git = Git::new(worktree_path(id)?);
+    let supervisor = Supervisor::new(store.clone(), runner, git).with_diff_budget(budget);
+    supervisor
+        .hand_back_stopped(id)
+        .await
+        .with_context(|| format!("handing back task {id}"))?;
+    writeln!(out, "{}", stop_message(&before, now))?;
+    report(&*store, id, out).await
 }
 
 /// Make `id` resumable: an approved running or stopped task whose heartbeat

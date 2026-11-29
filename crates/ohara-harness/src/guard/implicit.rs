@@ -14,10 +14,11 @@ use crate::error::{Error, Result};
 pub(super) const ALWAYS: [&str; 2] = ["contract.toml", ".ohara/**"];
 
 /// Build manifests and test-runner configuration, at any depth (workspace
-/// members and nested packages count). Changing, deleting or creating one
+/// members and nested packages count) and in any case (`makefile`,
+/// `Justfile`). Changing, deleting or creating one
 /// can change what a check builds or which tests it runs, so any change is
 /// a violation.
-pub(super) const MANIFESTS: [&str; 24] = [
+pub(super) const MANIFESTS: [&str; 34] = [
     "**/Cargo.toml",
     "**/.cargo/**",
     "**/rust-toolchain",
@@ -25,6 +26,7 @@ pub(super) const MANIFESTS: [&str; 24] = [
     "**/package.json",
     "**/pnpm-workspace.yaml",
     "**/.npmrc",
+    "**/.yarnrc*",
     "**/tsconfig*.json",
     "**/jest.config.*",
     "**/vitest.config.*",
@@ -36,15 +38,24 @@ pub(super) const MANIFESTS: [&str; 24] = [
     "**/setup.cfg",
     "**/tox.ini",
     "**/pytest.ini",
+    "**/.pytest.ini",
     "**/conftest.py",
     "**/noxfile.py",
+    "**/build.gradle*",
+    "**/settings.gradle*",
+    "**/gradle.properties",
+    "**/pom.xml",
+    "**/go.mod",
+    "**/go.sum",
+    "**/go.work",
     "**/Makefile",
     "**/GNUmakefile",
     "**/justfile",
+    "**/.justfile",
     "**/CMakeLists.txt",
 ];
 
-/// Lockfiles, at any depth: protected once they exist. Creating one (a
+/// Lockfiles, at any depth and in any case: protected once they exist. Creating one (a
 /// first `cargo build` in a library without a committed `Cargo.lock`) is
 /// allowed.
 pub(super) const LOCKFILES: [&str; 7] = [

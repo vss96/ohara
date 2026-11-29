@@ -79,6 +79,7 @@ fn template_contract(task: &TaskRecord, wf: &Workflow) -> Result<Contract> {
     let c = Contract {
         outcome: task.outcome.0.clone(),
         protected_paths: t.protected_paths.clone(),
+        allow_manifest_edits: vec![],
         budget: Budget {
             deadline: task.deadline,
             cost_ceiling_cents: task.cost_ceiling.map(|c| c.0),
@@ -297,12 +298,20 @@ pub(crate) async fn draft_in(
         other => Err(Error::Runtime(format!("contract agent ended {other:?}"))),
     };
     match drafted {
-        Ok(c) if !modified => Ok(Contract {
-            outcome: template.outcome,
-            budget: template.budget,
-            protected_paths: union_protected(&template.protected_paths, c.protected_paths),
-            ..c
-        }),
+        Ok(c) if !modified => {
+            if !c.allow_manifest_edits.is_empty() {
+                tracing::warn!(task = %task.id, allowed = ?c.allow_manifest_edits,
+                    "the draft tried to allow manifest edits; only the user can, at approval");
+            }
+            Ok(Contract {
+                outcome: template.outcome,
+                budget: template.budget,
+                protected_paths: union_protected(&template.protected_paths, c.protected_paths),
+                // Only the user grants manifest edits, at approval.
+                allow_manifest_edits: Vec::new(),
+                ..c
+            })
+        }
         other => {
             let mut parts = vec![FALLBACK_DETAIL.to_string()];
             if modified {
@@ -326,7 +335,10 @@ pub(crate) async fn draft_in(
                     task.id
                 )));
             }
-            Ok(fallback)
+            Ok(Contract {
+                allow_manifest_edits: Vec::new(),
+                ..fallback
+            })
         }
     }
 }
@@ -534,6 +546,39 @@ scale_max = 10
         draft_in(runner, store, &task("fix it"), wf, cwd, task_dir)
             .await
             .unwrap()
+    }
+
+    const ALLOWING: &str = r#"
+outcome = "x"
+allow_manifest_edits = ["Cargo.toml", "**/package.json"]
+[budget]
+deadline = "2001-01-01T00:00:00Z"
+[[script]]
+name = "py"
+run = ["pytest", "-q"]
+kind = "test"
+"#;
+
+    #[tokio::test]
+    async fn a_draft_cannot_grant_manifest_edits() {
+        let cwd = repo(&[("pyproject.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner(Some(ALLOWING), AgentStatus::Completed);
+        let store = MemStore::default();
+        let c = draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert_eq!(c.scripts[0].name, "py", "the draft was used");
+        assert!(
+            c.allow_manifest_edits.is_empty(),
+            "{:?}",
+            c.allow_manifest_edits
+        );
     }
 
     #[tokio::test]
