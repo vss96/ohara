@@ -1,6 +1,6 @@
 //! Streaming subprocess runner with deadline kill and transcript tee.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -33,17 +33,52 @@ const READ_CHUNK: usize = 8 * 1024;
 /// may be reused). `kill_on_drop` alone reaches only the direct child, so a
 /// cancelled run (supervisor timeout, Ctrl-C) would otherwise orphan the
 /// agent's workers. Synchronous on purpose: `Drop` cannot await.
-struct GroupKill(Option<u32>);
+///
+/// While armed it also keeps a `<transcript>.pgid` file naming the group, so
+/// a later `resume` can see an agent that outlived its supervisor (one killed
+/// with SIGKILL never runs this drop).
+struct GroupKill {
+    pid: Option<u32>,
+    file: Option<PathBuf>,
+}
 
 impl GroupKill {
+    fn arm(pid: Option<u32>, transcript: &Path) -> Self {
+        let file = pid.and_then(|pid| {
+            let file = pgid_file(transcript);
+            match std::fs::write(&file, format!("{pid}\n")) {
+                Ok(()) => Some(file),
+                Err(e) => {
+                    tracing::warn!("cannot record agent process group {pid}: {e}");
+                    None
+                }
+            }
+        });
+        Self { pid, file }
+    }
+
     fn disarm(&mut self) {
-        self.0 = None;
+        self.pid = None;
+        self.forget();
+    }
+
+    fn forget(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 
 impl Drop for GroupKill {
     fn drop(&mut self) {
-        let Some(pid) = self.0 else { return };
+        self.kill();
+        self.forget();
+    }
+}
+
+impl GroupKill {
+    fn kill(&self) {
+        let Some(pid) = self.pid else { return };
         let target = format!("-{pid}");
         let killed = std::process::Command::new("kill")
             .args(["-KILL", "--", &target])
@@ -61,8 +96,63 @@ impl Drop for GroupKill {
 /// alive, found through the `<log>.pgid` files [`run_streaming`] keeps while
 /// a group may live. Files of groups that are gone are removed.
 pub fn live_agent_groups(dir: &Path) -> Vec<u32> {
-    let _ = dir;
-    Vec::new()
+    let mut found = Vec::new();
+    let mut files = Vec::new();
+    collect_pgid_files(dir, 0, &mut files);
+    for file in files {
+        let pgid = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok());
+        match pgid.filter(|p| group_alive(*p)) {
+            Some(p) => found.push(p),
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
+    found
+}
+
+/// `<transcript>.pgid`.
+fn pgid_file(transcript: &Path) -> PathBuf {
+    let mut name = transcript.as_os_str().to_os_string();
+    name.push(".pgid");
+    PathBuf::from(name)
+}
+
+/// Deepest directory level searched below the task directory.
+const PGID_SEARCH_DEPTH: u32 = 4;
+
+fn collect_pgid_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        // Never descend into the worktree or through symlinks.
+        let descend = kind.is_dir() && depth < PGID_SEARCH_DEPTH && entry.file_name() != "worktree";
+        if descend {
+            collect_pgid_files(&path, depth + 1, out);
+            continue;
+        }
+        if kind.is_file() && path.extension().is_some_and(|e| e == "pgid") {
+            out.push(path);
+        }
+    }
+}
+
+/// True when process group `pgid` still has a member we may signal.
+fn group_alive(pgid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", "--", &format!("-{pgid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// How a streamed child process ended.
@@ -138,7 +228,7 @@ pub async fn run_streaming_env(
         .spawn()
         .map_err(|e| Error::Spawn(format!("{program}: {e}")))?;
     let pid = child.id();
-    let mut group = GroupKill(pid);
+    let mut group = GroupKill::arm(pid, transcript);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let mut readers = Vec::new();
