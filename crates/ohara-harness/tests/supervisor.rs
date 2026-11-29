@@ -508,7 +508,10 @@ async fn fixes_failing_test_and_succeeds() {
     assert_eq!(fx.git().resolve(&format!("ohara/{low}/1")), Some(head));
     assert_eq!(fx.git().resolve(&format!("ohara/{low}")), None);
     let note = std::fs::read_to_string(fx.worktree.parent().unwrap().join("handback.txt")).unwrap();
-    assert!(note.contains(&format!("git push -u origin ohara/{low}/1")), "{note}");
+    assert!(
+        note.contains(&format!("git push -u origin ohara/{low}/1")),
+        "{note}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
