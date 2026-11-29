@@ -417,6 +417,66 @@ async fn approve_recovers_after_freeze_succeeded_but_record_update_failed() {
 }
 
 #[tokio::test]
+async fn approve_rejects_an_expired_recovered_deadline() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let t0 = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::minutes(10))),
+        t0,
+    )
+    .await
+    .unwrap();
+    let flaky = Flaky {
+        inner: &env.store,
+        armed: std::sync::atomic::AtomicBool::new(true),
+    };
+    assert!(approve(&flaky, &t.id, t0, None).await.is_err());
+    let err = approve(&flaky, &t.id, t0 + Duration::minutes(20), None)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("already passed"), "{msg}");
+    assert!(
+        msg.contains(&format!("refs/ohara/tasks/{}/contract", t.id)),
+        "{msg}"
+    );
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::AwaitingApproval);
+}
+
+#[tokio::test]
+async fn approve_measures_the_for_budget_from_after_the_edit() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    let mut slow = |_: &Path| -> anyhow::Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        Ok(())
+    };
+    let run = approve(&env.store, &t.id, now, Some(&mut slow))
+        .await
+        .unwrap();
+    let floor = now + Duration::milliseconds(400);
+    assert!(run.heartbeat_at.unwrap() >= floor, "{:?}", run.heartbeat_at);
+    assert!(
+        run.deadline.0 >= floor + Duration::hours(1),
+        "{:?}",
+        run.deadline
+    );
+}
+
+#[tokio::test]
 async fn failed_create_removes_worktree_and_branch() {
     let _g = env_lock().lock().await;
     let mut env = setup(true).await;
