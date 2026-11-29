@@ -10,6 +10,7 @@ use ohara_core::task::{
 use ohara_harness::contract::freeze::{freeze, load_frozen};
 use ohara_harness::contract::Contract;
 use ohara_harness::git::Git;
+use ohara_harness::guard::protect_script_files;
 
 use super::clock::split_detail;
 use super::{blocking, pending_path, shown_path, task_dir, worktree_path};
@@ -209,8 +210,15 @@ pub async fn approve(
 
     let worktree = worktree_path(id)?;
     let task_id = *id;
-    let frozen =
-        blocking(move || freeze_or_recover(&Git::new(&worktree), &task_id, &contract)).await?;
+    let frozen = blocking(move || {
+        let git = Git::new(&worktree);
+        // The files the scripts run give them their meaning: freeze them
+        // as protected paths too.
+        let mut contract = contract;
+        protect_script_files(&mut contract, &git)?;
+        freeze_or_recover(&git, &task_id, &contract)
+    })
+    .await?;
     if frozen.budget.deadline.0 <= now {
         bail!(expired_freeze_message(
             id,

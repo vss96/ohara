@@ -1,5 +1,6 @@
 //! Guard: protected paths and test weakening.
 
+mod implicit;
 mod weakening;
 
 use std::path::PathBuf;
@@ -11,9 +12,6 @@ use crate::error::{Error, Result};
 use crate::git::Git;
 
 use weakening::TestFiles;
-
-/// Paths protected regardless of the contract's own list.
-const IMPLICIT_PROTECTED: [&str; 2] = ["contract.toml", ".ohara/**"];
 
 /// A rule the agent's work broke.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,7 +73,7 @@ pub struct FileChange {
 /// that should exist is an error, never a clean report. `--no-renames` makes a
 /// rename or deletion list both the old and the new path.
 pub fn guard(git: &Git, c: &Contract, from: &str, to: &str) -> Result<GuardReport> {
-    let protected = protected_set(c)?;
+    let protected = Protection::of(c)?;
     let tests = TestFiles::new()?;
     let out = git.run(&["diff", "--name-status", "-z", "--no-renames", from, to])?;
     let mut entries = parse_name_status(&out)?;
@@ -115,19 +113,19 @@ fn parse_name_status(out: &str) -> Result<Vec<(char, String)>> {
 
 /// Pure core of [`guard`]: violations for already-gathered changes.
 pub fn check(c: &Contract, files: &[FileChange]) -> Result<GuardReport> {
-    Ok(evaluate(c, &protected_set(c)?, &TestFiles::new()?, files))
+    Ok(evaluate(c, &Protection::of(c)?, &TestFiles::new()?, files))
 }
 
 fn evaluate(
     c: &Contract,
-    protected: &GlobSet,
+    protected: &Protection,
     tests: &TestFiles,
     files: &[FileChange],
 ) -> GuardReport {
     let allow_removal = c.scripts.iter().any(|s| s.allow_test_removal);
     let mut violations = Vec::new();
     for f in files {
-        if protected.is_match(&f.path) {
+        if protected.covers(f) {
             violations.push(Violation::ProtectedPathChanged(PathBuf::from(&f.path)));
         }
         if tests.is_test_file(&f.path, f.before.as_deref(), f.after.as_deref()) {
@@ -142,13 +140,58 @@ fn evaluate(
     GuardReport { violations }
 }
 
-fn protected_set(c: &Contract) -> Result<GlobSet> {
+/// Add to `c.protected_paths` every file its scripts name (`python
+/// check.py`, `./scripts/check.sh`) that is tracked at `HEAD` of the
+/// worktree `git` is rooted at and not protected already. Run at approval,
+/// before the contract is frozen, so the frozen contract (and its hash)
+/// carries them and the user sees them in the approval report. Returns the
+/// paths added.
+pub fn protect_script_files(c: &mut Contract, git: &Git) -> Result<Vec<String>> {
+    let covered = glob_set(c.protected_paths.iter().map(|g| normalize_glob(g)))?;
+    let mut added = Vec::new();
+    for path in implicit::script_paths(c) {
+        let tracked = git
+            .run(&["ls-files", "--error-unmatch", "--", &path])
+            .is_ok_and(|out| out.lines().any(|l| l == path));
+        if tracked && !covered.is_match(&path) {
+            added.push(path);
+        }
+    }
+    c.protected_paths.extend(added.iter().cloned());
+    Ok(added)
+}
+
+/// Everything the guard protects for one contract.
+struct Protection {
+    /// Any change to these is a violation: the contract's own list (which
+    /// approval extends with the files its scripts name), the harness's
+    /// files and build manifests.
+    paths: GlobSet,
+    /// Lockfiles: changing or deleting one is a violation, creating is not.
+    locks: GlobSet,
+}
+
+impl Protection {
+    fn of(c: &Contract) -> Result<Self> {
+        let named = c
+            .protected_paths
+            .iter()
+            .map(|g| normalize_glob(g))
+            .chain(implicit::ALWAYS.map(str::to_string))
+            .chain(implicit::MANIFESTS.map(str::to_string));
+        Ok(Self {
+            paths: glob_set(named)?,
+            locks: glob_set(implicit::LOCKFILES.map(str::to_string))?,
+        })
+    }
+
+    fn covers(&self, f: &FileChange) -> bool {
+        self.paths.is_match(&f.path) || (f.before.is_some() && self.locks.is_match(&f.path))
+    }
+}
+
+fn glob_set(patterns: impl IntoIterator<Item = String>) -> Result<GlobSet> {
     let mut b = GlobSetBuilder::new();
-    let patterns = c
-        .protected_paths
-        .iter()
-        .map(|g| normalize_glob(g))
-        .chain(IMPLICIT_PROTECTED.map(str::to_string));
     for g in patterns {
         // Each pattern also protects everything beneath it, so a bare
         // directory name covers its contents.

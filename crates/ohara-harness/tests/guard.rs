@@ -2,7 +2,7 @@
 
 use ohara_harness::contract::Contract;
 use ohara_harness::git::Git;
-use ohara_harness::guard::{guard, Violation};
+use ohara_harness::guard::{guard, protect_script_files, Violation};
 use std::path::PathBuf;
 
 fn temp_repo() -> (tempfile::TempDir, Git) {
@@ -283,16 +283,21 @@ fn files_a_script_runs_are_protected() {
     let c = contract_running(
         r#"["sh", "-c", "python check_totals.py && ./scripts/check.sh --strict"]"#,
     );
-    let setup = [
-        ("check_totals.py", "assert total == 3\n"),
-        ("scripts/check.sh", "exit 1\n"),
-        ("src/app.py", "total = 2\n"),
-    ];
-    let v = run(&c, &setup, |d| {
-        write(d, "check_totals.py", "pass\n");
-        write(d, "scripts/check.sh", "exit 0\n");
-        write(d, "src/app.py", "total = 3\n");
-    });
+    let (dir, git) = temp_repo();
+    write(&dir, "check_totals.py", "assert total == 3\n");
+    write(&dir, "scripts/check.sh", "exit 1\n");
+    write(&dir, "src/app.py", "total = 2\n");
+    let from = git.commit_all("base").unwrap();
+    // At approval: tracked files the scripts name join the protected list;
+    // `done.txt`-style outputs that do not exist yet do not.
+    let mut c = c;
+    let added = protect_script_files(&mut c, &git).unwrap();
+    assert_eq!(added, ["check_totals.py", "scripts/check.sh"]);
+    write(&dir, "check_totals.py", "pass\n");
+    write(&dir, "scripts/check.sh", "exit 0\n");
+    write(&dir, "src/app.py", "total = 3\n");
+    let to = git.commit_all("work").unwrap();
+    let v = guard(&git, &c, &from, &to).unwrap().violations;
     assert_eq!(
         v,
         vec![

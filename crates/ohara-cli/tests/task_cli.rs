@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
-use ohara_cli::commands::task::approve::{approval_report, approve};
+use ohara_cli::commands::task::approve::{approval_report, approve, load_frozen_contract};
 use ohara_cli::commands::task::clock::{parse_cost, parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, create_until, CreateOpts};
 use ohara_cli::commands::task::review::{apply_json, regenerate_reports, review_interactive};
@@ -1603,4 +1603,46 @@ async fn max_cost_flag_sets_the_ceiling_and_config_supplies_a_default() {
     .await
     .unwrap();
     assert_eq!(t.cost_ceiling, Some(CostCents(900)), "config default");
+}
+
+// ------------------------------------------- script files (I9)
+
+#[tokio::test]
+async fn approve_protects_the_files_the_scripts_run() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    std::fs::write(env.repo.path().join("check.sh"), "exit 0\n").unwrap();
+    git(env.repo.path(), &["add", "check.sh"]);
+    git(env.repo.path(), &["commit", "-q", "-m", "check"]);
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    let pending = pending_file(&t);
+    let text = std::fs::read_to_string(&pending).unwrap();
+    let mut c = ohara_harness::contract::Contract::parse(&text).unwrap();
+    c.scripts[0].run = vec![
+        "sh".into(),
+        "-c".into(),
+        "./check.sh && test -f out.txt".into(),
+    ];
+    std::fs::write(&pending, c.to_toml()).unwrap();
+    std::fs::write(
+        pending.with_file_name("contract.shown"),
+        c.hash().to_string(),
+    )
+    .unwrap();
+    let approved = approve(&env.store, &t.id, now, None).await.unwrap();
+    let frozen = load_frozen_contract(&approved).await.unwrap();
+    assert!(
+        frozen.protected_paths.iter().any(|p| p == "check.sh"),
+        "{:?}",
+        frozen.protected_paths
+    );
+    assert!(!frozen.protected_paths.iter().any(|p| p == "out.txt"));
 }
