@@ -142,19 +142,40 @@ fn evaluate(
 
 /// Add to `c.protected_paths` every file its scripts name (`python
 /// check.py`, `./scripts/check.sh`) that is tracked at `HEAD` of the
-/// worktree `git` is rooted at and not protected already. Run at approval,
-/// before the contract is frozen, so the frozen contract (and its hash)
-/// carries them and the user sees them in the approval report. Returns the
-/// paths added.
+/// worktree `git` is rooted at and not protected already; a tracked symlink
+/// also protects its target. Run at approval, before the contract is frozen,
+/// so the frozen contract (and its hash) carries them and the user sees them
+/// in the approval report. Returns the paths added.
+///
+/// Fails closed: a git error is an error, never "untracked", and a named
+/// symlink that leads outside the worktree is refused.
 pub fn protect_script_files(c: &mut Contract, git: &Git) -> Result<Vec<String>> {
+    let root = std::fs::canonicalize(git.cwd())?;
     let covered = glob_set(c.protected_paths.iter().map(|g| normalize_glob(g)))?;
-    let mut added = Vec::new();
+    let mut added: Vec<String> = Vec::new();
     for path in implicit::script_paths(c) {
-        let tracked = git
-            .run(&["ls-files", "--error-unmatch", "--", &path])
-            .is_ok_and(|out| out.lines().any(|l| l == path));
-        if tracked && !covered.is_match(&path) {
-            added.push(path);
+        let tracked = git.run_raw(&["ls-files", "-z", "--", &path], None)?;
+        let is_tracked = tracked.split(|b| *b == 0).any(|p| p == path.as_bytes());
+        if !is_tracked {
+            continue;
+        }
+        let mut paths = vec![path.clone()];
+        let full = root.join(&path);
+        let is_link = std::fs::symlink_metadata(&full)?.file_type().is_symlink();
+        if is_link {
+            let target = std::fs::canonicalize(&full)?;
+            let inside = target.strip_prefix(&root).map_err(|_| {
+                Error::Guard(format!(
+                    "script file {path} links outside the worktree ({}); refusing to approve",
+                    target.display()
+                ))
+            })?;
+            paths.push(inside.to_string_lossy().into_owned());
+        }
+        for p in paths {
+            if !covered.is_match(&p) && !added.contains(&p) {
+                added.push(p);
+            }
         }
     }
     c.protected_paths.extend(added.iter().cloned());
