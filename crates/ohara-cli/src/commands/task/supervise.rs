@@ -9,10 +9,11 @@ use chrono::{DateTime, Utc};
 use ohara_core::task::{StateChange, TaskId, TaskRecord, TaskState, TaskStore};
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::git::Git;
-use ohara_harness::supervisor::Supervisor;
+use ohara_harness::supervisor::{Supervisor, HANDBACK_NOTE};
+use ohara_harness::workflow::Workflow;
 
 use super::view::heartbeat_is_fresh;
-use super::worktree_path;
+use super::{task_dir, worktree_path};
 
 async fn get(store: &dyn TaskStore, id: &TaskId) -> Result<TaskRecord> {
     store
@@ -54,7 +55,15 @@ pub async fn supervise_until(
         out,
         "task {id}: supervising (Ctrl-C or `ohara task stop {id}` to stop)"
     )?;
-    let supervisor = Supervisor::new(store.clone(), runner, git);
+    let task = get(&*store, id).await?;
+    let budget = match Workflow::load(&task.workflow) {
+        Ok(w) => w.diff_budget_lines,
+        Err(e) => {
+            tracing::warn!(task = %id, error = %e, "workflow unavailable; one increment per run");
+            0
+        }
+    };
+    let supervisor = Supervisor::new(store.clone(), runner, git).with_diff_budget(budget);
     let finished = tokio::select! {
         ran = supervisor.run(id) => Some(ran),
         _ = cancel => None,
@@ -90,6 +99,11 @@ pub async fn supervise_until(
         t.branch,
         t.round
     )?;
+    // What hand-back published, and the commands left for the user.
+    let note = task_dir(id)?.join(HANDBACK_NOTE);
+    if let Ok(text) = std::fs::read_to_string(note) {
+        write!(out, "{text}")?;
+    }
     Ok(t)
 }
 

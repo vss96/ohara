@@ -9,11 +9,14 @@
 //! `Running` by a crashed supervisor is marked `Aborted`.
 
 mod clock;
+mod deliver;
 mod isolation;
 mod phases;
 mod prompt;
 mod records;
 mod resume;
+
+pub use deliver::HANDBACK_NOTE;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +32,7 @@ use crate::contract::Contract;
 use crate::decisions::mcp_config_for;
 use crate::error::{Error, Result};
 use crate::git::Git;
+use crate::handback::{Outward, SystemOutward};
 
 use clock::{Clock, Heartbeat};
 use isolation::Baseline;
@@ -122,6 +126,8 @@ pub struct Supervisor {
     runner: RoleRunner,
     git: Git,
     heartbeat_every: Duration,
+    outward: Arc<dyn Outward>,
+    diff_budget: u32,
 }
 
 /// Run blocking `git`/process work off the async runtime.
@@ -169,12 +175,27 @@ impl Supervisor {
             runner,
             git,
             heartbeat_every: HEARTBEAT_EVERY,
+            outward: Arc::new(SystemOutward),
+            diff_budget: 0,
         }
     }
 
     /// Override the heartbeat interval (default 10 s).
     pub fn with_heartbeat_every(mut self, every: Duration) -> Self {
         self.heartbeat_every = every;
+        self
+    }
+
+    /// Maximum diff size per increment in lines (the workflow's
+    /// `diff_budget_lines`); 0, the default, means one increment per run.
+    pub fn with_diff_budget(mut self, lines: u32) -> Self {
+        self.diff_budget = lines;
+        self
+    }
+
+    /// Replace the runner of outward commands (`git push`, `gh`).
+    pub fn with_outward(mut self, outward: Arc<dyn Outward>) -> Self {
+        self.outward = outward;
         self
     }
 
@@ -298,6 +319,7 @@ impl Supervisor {
             End::Aborted(why) => self.finish(&run.id, TaskState::Aborted, Some(why)).await?,
             End::Halted(state) => self.stamp_finished(&run.id, state).await?,
         };
+        self.deliver(run).await;
         tracing::info!(
             task = %run.id,
             state = state.as_str(),

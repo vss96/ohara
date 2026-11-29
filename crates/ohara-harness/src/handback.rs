@@ -3,11 +3,12 @@
 mod increments;
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 use ohara_core::task::TaskRecord;
 
-use crate::error::Result;
-use crate::git::Git;
+use crate::error::{Error, Result};
+use crate::git::{Git, SAFE_CONFIG};
 
 pub use increments::cut_increments;
 
@@ -50,7 +51,7 @@ pub struct Delivery {
 }
 
 /// Runs the outward-facing commands (`git push`, `gh`).
-pub trait Outward {
+pub trait Outward: Send + Sync {
     /// Run `program args` in `cwd`; returns stdout.
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<String>;
 }
@@ -60,18 +61,127 @@ pub trait Outward {
 pub struct SystemOutward;
 
 impl Outward for SystemOutward {
-    fn run(&self, _program: &str, _args: &[String], _cwd: &Path) -> Result<String> {
-        Ok(String::new())
+    fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<String> {
+        let out = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| Error::Spawn(format!("{program}: {e}")))?;
+        if !out.status.success() {
+            return Err(Error::Runtime(format!(
+                "{program} {} failed ({}): {}",
+                args.join(" "),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 }
 
-/// Create the branches `ohara/<id>/<n>` for `increments`.
+/// The task's increment branch `ohara/<id, lowercase>/<n>`.
+fn increment_branch(task: &TaskRecord, n: u32) -> String {
+    format!("ohara/{}/{n}", task.id.to_string().to_lowercase())
+}
+
+/// git cannot hold both `ohara/<id>` and `ohara/<id>/<n>`: when the task's
+/// working branch sits exactly at the last increment, detach the worktree
+/// and drop the branch (the increment branches carry its commits).
+fn free_branch_namespace(git: &Git, task: &TaskRecord, last: &Increment) -> Result<()> {
+    let Some(tip) = git.resolve(&task.branch) else {
+        return Ok(());
+    };
+    if tip != last.to {
+        return Err(Error::Git(format!(
+            "branch {} is at {tip}, not at the last checkpoint {}; refusing to replace it",
+            task.branch, last.to
+        )));
+    }
+    git.detach_head()?;
+    git.branch_delete(&task.branch)
+}
+
+/// The publish commands for one increment, as `(program, args)` pairs.
+fn commands(branch: &str, base: &str) -> [(&'static str, Vec<String>); 2] {
+    let owned = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    [
+        ("git", owned(&["push", "-u", "origin", branch])),
+        (
+            "gh",
+            owned(&[
+                "pr", "create", "--draft", "--base", base, "--head", branch, "--fill",
+            ]),
+        ),
+    ]
+}
+
+fn render((program, args): &(&str, Vec<String>)) -> String {
+    format!("{program} {}", args.join(" "))
+}
+
+/// Create the branches `ohara/<id>/<n>` at each increment's end, stacked in
+/// order, and publish them.
+///
+/// With [`PrMode::LocalOnly`], or a task created without `--push`, or no
+/// GitHub `origin`, nothing leaves the machine: each [`Delivery`] carries the
+/// exact `git push` / `gh pr create --draft` commands to run. Otherwise each
+/// branch is pushed and a draft PR is opened against the previous branch (the
+/// first against the remote's default branch). A failed push or `gh` call is
+/// logged and leaves that delivery's commands for the user.
 pub fn publish(
-    _git: &Git,
-    _task: &TaskRecord,
-    _increments: &[Increment],
-    _pr: PrMode,
-    _outward: &dyn Outward,
+    git: &Git,
+    task: &TaskRecord,
+    increments: &[Increment],
+    pr: PrMode,
+    outward: &dyn Outward,
 ) -> Result<Vec<Delivery>> {
-    Ok(Vec::new())
+    let Some(last) = increments.last() else {
+        return Ok(Vec::new());
+    };
+    free_branch_namespace(git, task, last)?;
+    let github = pr == PrMode::Draft
+        && task.push
+        && git
+            .remote_url("origin")
+            .is_some_and(|url| url.contains("github.com"));
+    let mut base = git.default_branch().unwrap_or_else(|| "main".to_string());
+    let mut out = Vec::new();
+    let mut pushing = github;
+    for inc in increments {
+        let branch = increment_branch(task, inc.n);
+        git.branch_force(&branch, &inc.to)?;
+        let cmds = commands(&branch, &base);
+        let mut delivery = Delivery {
+            branch: branch.clone(),
+            pr_url: None,
+            commands: cmds.iter().map(render).collect(),
+        };
+        if pushing {
+            match open_pr(git, outward, &cmds) {
+                Ok(url) => {
+                    delivery.pr_url = Some(url);
+                    delivery.commands.clear();
+                }
+                Err(e) => {
+                    tracing::warn!(branch = %branch, error = %e, "publishing failed; commands left for the user");
+                    pushing = false;
+                }
+            }
+        }
+        base = branch;
+        out.push(delivery);
+    }
+    Ok(out)
+}
+
+/// Push, then open the draft PR; returns its URL.
+fn open_pr(git: &Git, outward: &dyn Outward, cmds: &[(&str, Vec<String>); 2]) -> Result<String> {
+    let [(push, push_args), (gh, gh_args)] = cmds;
+    // Hooks and fsmonitor are agent-writable: never let `git push` run them.
+    let mut safe: Vec<String> = SAFE_CONFIG.iter().map(|s| (*s).to_string()).collect();
+    safe.extend(push_args.iter().cloned());
+    outward.run(push, &safe, git.cwd())?;
+    let out = outward.run(gh, gh_args, git.cwd())?;
+    Ok(out.lines().last().unwrap_or_default().trim().to_string())
 }
