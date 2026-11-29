@@ -1,6 +1,12 @@
 //! Hand-back: turn a run's checkpoints into stacked increment branches.
 
 mod increments;
+/// The self-contained `review.html` page.
+pub mod review_html;
+/// The Markdown hand-back summary.
+pub mod summary;
+#[cfg(test)]
+mod test_fixtures;
 
 use std::path::Path;
 use std::process::{Command, Stdio};

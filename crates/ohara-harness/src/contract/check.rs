@@ -3,13 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use ohara_core::task::{ContractHash, Deadline};
+use serde::{Deserialize, Serialize};
 
 use super::{test_output, Contract, Script, ScriptKind};
 use crate::agent::process::run_streaming;
 use crate::error::{Error, Result};
 
 /// Outcome of one script.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptResult {
     /// Script name.
     pub name: String,
@@ -43,7 +44,7 @@ impl From<&ScriptResult> for ohara_core::task::decision::ScriptResult {
 }
 
 /// Result of running every script.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CheckReport {
     /// Per-script results, in contract order.
     pub scripts: Vec<ScriptResult>,
