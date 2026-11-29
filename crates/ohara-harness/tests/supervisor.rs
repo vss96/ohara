@@ -501,6 +501,14 @@ async fn fixes_failing_test_and_succeeds() {
     assert_eq!(d.state, DecisionState::Settled);
     assert_eq!(d.checkpoint_sha.as_deref(), Some(head.as_str()));
     assert!(fx.git().status_porcelain().unwrap().trim().is_empty());
+
+    // Hand-back cut the run into a branch at the checkpoint (no `--push`, so
+    // nothing left the machine) and recorded the commands to publish it.
+    let low = id.to_string().to_lowercase();
+    assert_eq!(fx.git().resolve(&format!("ohara/{low}/1")), Some(head));
+    assert_eq!(fx.git().resolve(&format!("ohara/{low}")), None);
+    let note = std::fs::read_to_string(fx.worktree.parent().unwrap().join("handback.txt")).unwrap();
+    assert!(note.contains(&format!("git push -u origin ohara/{low}/1")), "{note}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
