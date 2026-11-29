@@ -396,6 +396,15 @@ mod tests {
     /// A runner over one fake whose edit hook writes `draft` (if any) to the
     /// scratch path the prompt names.
     fn runner(draft: Option<&'static str>, status: AgentStatus) -> (RoleRunner, Arc<FakeRuntime>) {
+        runner_with(draft, status, |_| {})
+    }
+
+    /// [`runner`] whose agent also runs `extra` (e.g. to create stray files).
+    fn runner_with(
+        draft: Option<&'static str>,
+        status: AgentStatus,
+        extra: impl Fn(&AgentRequest) + Send + Sync + 'static,
+    ) -> (RoleRunner, Arc<FakeRuntime>) {
         let name = RuntimeName("fake".into());
         let spec = RuntimeSpec {
             kind: RuntimeKind::Fake,
@@ -415,6 +424,7 @@ mod tests {
             exit_code: None,
         };
         let fake = Arc::new(FakeRuntime::new(name, vec![outcome]).with_edit(move |req| {
+            extra(req);
             let Some(body) = draft else { return };
             let marker = "exactly this file, and nowhere else:";
             let path = req
@@ -530,6 +540,81 @@ scale_max = 10
                 Some("drafting fell back to template")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn workflow_role_override_picks_the_runtime_for_contract() {
+        let mk = |n: &str| {
+            let name = RuntimeName(n.into());
+            let outcome = AgentOutcome {
+                status: AgentStatus::Completed,
+                final_message: String::new(),
+                cost: None,
+                exit_code: None,
+            };
+            (
+                name.clone(),
+                Arc::new(FakeRuntime::new(name, vec![outcome])),
+            )
+        };
+        let ((n1, global), (n2, alt)) = (mk("fake"), mk("alt"));
+        let spec = RuntimeSpec {
+            kind: RuntimeKind::Fake,
+            model: None,
+            command: None,
+            prompt: None,
+            done: None,
+        };
+        let cfg = HarnessConfig {
+            runtimes: BTreeMap::from([(n1.clone(), spec.clone()), (n2.clone(), spec)]),
+            roles: RoleMap(BTreeMap::from([(Role::Contract, vec![n1])])),
+        };
+        let (g, a) = (global.clone(), alt.clone());
+        let runner = RoleRunner::new(&cfg, move |n, _| match n.0.as_str() {
+            "alt" => a.clone(),
+            _ => g.clone(),
+        })
+        .unwrap();
+        let mut wf = bug_workflow();
+        wf.roles = Some(RoleMap(BTreeMap::from([(Role::Contract, vec![n2])])));
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        draft(
+            &runner,
+            &MemStore::default(),
+            &wf,
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert_eq!(alt.calls().len(), 1);
+        assert!(global.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_ignored_files_from_the_agent_are_removed() {
+        let cwd = repo(&[("Cargo.toml", ""), (".gitignore", ".env\n")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            std::fs::write(req.cwd.join(".env"), "SECRET=1").unwrap();
+        });
+        let store = MemStore::default();
+        let c = draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        assert!(
+            !cwd.path().join(".env").exists(),
+            "ignored file left behind"
+        );
+        let updated = store.updated.lock().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert!(updated[0].detail.as_deref().unwrap().contains("modified"));
+        assert_eq!(c.scripts[0].name, "tests", "template, not the draft");
     }
 
     #[tokio::test]
