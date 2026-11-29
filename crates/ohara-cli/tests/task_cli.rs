@@ -16,7 +16,9 @@ use ohara_cli::commands::task::supervise::{
     prepare_resume, stop, stop_message, supervise, supervise_until,
 };
 use ohara_cli::commands::task::view::{render_list, render_task};
-use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
+use ohara_cli::commands::task::{
+    create_flow, resolve_budget, Args as TaskArgs, Interrupted, TaskCmd,
+};
 use ohara_core::task::decision::DecisionRecord;
 use ohara_core::task::{
     CostCents, RuntimeName, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
@@ -1645,4 +1647,45 @@ async fn approve_protects_the_files_the_scripts_run() {
         frozen.protected_paths
     );
     assert!(!frozen.protected_paths.iter().any(|p| p == "out.txt"));
+}
+
+// ------------------------------------------- interrupted prompt (N1)
+
+#[tokio::test]
+async fn an_interrupted_approval_prompt_leaves_the_task_awaiting_approval() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let mut out = Vec::new();
+    let args = parse_task(&[
+        "add a retry helper",
+        "--for",
+        "1h",
+        "--repo",
+        env.repo.path().to_str().unwrap(),
+    ])
+    .unwrap();
+    let mut interrupted = |_: &str| -> anyhow::Result<String> { Err(Interrupted.into()) };
+    let err = create_flow(
+        &env.store,
+        &env.runner,
+        args,
+        Utc::now(),
+        &mut out,
+        &mut interrupted,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ohara task approve"), "{err}");
+    let tasks = env.store.list_tasks().await.unwrap();
+    let t = tasks.last().unwrap();
+    assert_eq!(t.state, TaskState::AwaitingApproval);
+    let detail = t.detail.clone().unwrap_or_default();
+    assert!(detail.contains("approval prompt interrupted"), "{detail}");
+    let (budget, _) = ohara_cli::commands::task::clock::split_detail(Some(&detail));
+    assert_eq!(
+        budget,
+        Some(Duration::hours(1)),
+        "the --for budget survives"
+    );
 }

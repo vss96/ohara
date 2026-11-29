@@ -170,6 +170,18 @@ pub fn resolve_budget(args: &Args, now: chrono::DateTime<Utc>) -> Result<Budget>
 /// Asks the user a question and returns the lowercased answer.
 pub type Ask<'a> = dyn FnMut(&str) -> Result<String> + 'a;
 
+/// What an [`Ask`] returns when a signal interrupted the prompt.
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
 fn stdin_ask(question: &str) -> Result<String> {
     print!("{question} ");
     std::io::stdout().flush()?;
