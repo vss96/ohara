@@ -4,7 +4,8 @@ use chrono::Utc;
 use ohara_core::task::{CostCents, Role, RuntimeName, StepRecord, StepState};
 
 use super::clock::DEADLINE;
-use super::{blocking, prompt, reset_to, End, Next, Phase, Run, Supervisor};
+use super::isolation::Baseline;
+use super::{blocking, prompt, reset_to, unwind, End, Next, Phase, Run, Supervisor};
 use crate::agent::{AgentRequest, AgentStatus};
 use crate::contract::check::check;
 use crate::decisions::{settle_round, Settlement};
@@ -74,6 +75,8 @@ impl Supervisor {
     pub(super) async fn build(&self, run: &mut Run) -> Result<Next> {
         let round = run.round;
         self.store.set_round(&run.id, round).await?;
+        let git = self.git.clone();
+        run.baseline = Some(blocking(move || Baseline::take(&git)).await?);
         let task = self.task(&run.id).await?;
         let decisions = self.store.list_decisions(&run.id).await?;
         let prompt = prompt::builder(
@@ -171,8 +174,12 @@ impl Supervisor {
     /// and note it on the builder step.
     async fn discard_round(&self, run: &Run, reason: &str) -> Result<()> {
         tracing::info!(task = %run.id, round = run.round, reason, "round discarded");
-        let (git, sha) = (self.git.clone(), run.checkpoint.clone());
-        blocking(move || reset_to(&git, &sha)).await?;
+        let (git, sha, base) = (
+            self.git.clone(),
+            run.checkpoint.clone(),
+            run.baseline.clone(),
+        );
+        blocking(move || unwind(&git, base.as_ref(), &sha)).await?;
         let round = run.round;
         self.reject_proposed(&run.id, |d| d.round == round, reason)
             .await?;
@@ -189,6 +196,18 @@ impl Supervisor {
     /// Guard: stage the round's work as a tree and check it against the
     /// checkpoint. A violation discards the round.
     pub(super) async fn guard_round(&self, run: &mut Run) -> Result<Next> {
+        let base = run.baseline.clone();
+        let meta_changed = blocking(move || match &base {
+            Some(b) => b.meta_changed(),
+            None => Ok(false),
+        })
+        .await?;
+        if meta_changed {
+            self.discard_round(run, "guard: git metadata changed")
+                .await?;
+            run.next_round();
+            return Ok(Next::To(Phase::Build));
+        }
         let (git, contract, from) = (
             self.git.clone(),
             run.contract.clone(),
@@ -246,6 +265,16 @@ impl Supervisor {
     /// decisions against the results, then hand back or start a new round.
     pub(super) async fn check_round(&self, run: &mut Run) -> Result<Next> {
         let round = run.round;
+        // Ignored files the builder created must not influence the check.
+        let (git, base) = (self.git.clone(), run.baseline.clone());
+        let removed = blocking(move || match &base {
+            Some(b) => b.remove_new_ignored(&git),
+            None => Ok(Vec::new()),
+        })
+        .await?;
+        if !removed.is_empty() {
+            tracing::info!(task = %run.id, round, ?removed, "removed new ignored files before the check");
+        }
         let logs = run.task_dir.join("checks").join(format!("round-{round}"));
         tokio::fs::create_dir_all(&logs).await?;
         let report = check(

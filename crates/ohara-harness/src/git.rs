@@ -5,6 +5,7 @@
 //! The API is synchronous so `reset_hard` fits the `Fn() -> Result<()>` reset
 //! closure taken by the role runner.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -207,6 +208,41 @@ impl Git {
             .run(&["rev-parse", &format!("{commit}^{{tree}}")])?
             .trim()
             .to_string())
+    }
+
+    /// Git metadata a builder could use to change what later rounds see:
+    /// the common dir's `info/exclude` and `config`, and this worktree's
+    /// `config.worktree`. Paths are absolute; the files may not exist.
+    pub fn metadata_files(&self) -> Result<Vec<PathBuf>> {
+        let dir = |flag: &str| -> Result<PathBuf> {
+            let out = self.run(&["rev-parse", "--path-format=absolute", flag])?;
+            Ok(PathBuf::from(out.trim()))
+        };
+        let common = dir("--git-common-dir")?;
+        let own = dir("--git-dir")?;
+        Ok(vec![
+            common.join("info").join("exclude"),
+            common.join("config"),
+            own.join("config.worktree"),
+        ])
+    }
+
+    /// Ignored untracked paths, with wholly ignored directories collapsed to
+    /// `dir/` (`git ls-files -o -i --exclude-standard --directory`).
+    pub fn ignored_paths(&self) -> Result<BTreeSet<String>> {
+        let out = self.run(&[
+            "ls-files",
+            "-o",
+            "-i",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ])?;
+        Ok(out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
     /// Tracked files whose changes git would not see: flagged

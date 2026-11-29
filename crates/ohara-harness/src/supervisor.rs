@@ -9,6 +9,7 @@
 //! `Running` by a crashed supervisor is marked `Aborted`.
 
 mod clock;
+mod isolation;
 mod phases;
 mod prompt;
 mod records;
@@ -30,6 +31,7 @@ use crate::error::{Error, Result};
 use crate::git::Git;
 
 use clock::{Clock, Heartbeat};
+use isolation::Baseline;
 
 /// How often a running supervisor writes the task heartbeat.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
@@ -101,6 +103,8 @@ struct Run {
     tree: Option<String>,
     /// Consecutive rounds whose builder never completed.
     failed_builds: u32,
+    /// Git metadata and ignored files as they were before this round's build.
+    baseline: Option<Baseline>,
 }
 
 impl Run {
@@ -108,6 +112,7 @@ impl Run {
         self.round += 1;
         self.builder = None;
         self.tree = None;
+        self.baseline = None;
     }
 }
 
@@ -141,6 +146,16 @@ fn reset_to(git: &Git, sha: &str) -> Result<()> {
     }
     git.reset_hard(sha)?;
     git.clean()
+}
+
+/// Undo a round: restore git metadata and drop new ignored files (when a
+/// pre-build baseline exists), then [`reset_to`] the checkpoint.
+fn unwind(git: &Git, baseline: Option<&Baseline>, sha: &str) -> Result<()> {
+    if let Some(b) = baseline {
+        b.restore_meta()?;
+        b.remove_new_ignored(git)?;
+    }
+    reset_to(git, sha)
 }
 
 impl Supervisor {
@@ -200,6 +215,7 @@ impl Supervisor {
             builder: None,
             tree: None,
             failed_builds: 0,
+            baseline: None,
         };
         tracing::info!(task = %id, round, checkpoint = %run.checkpoint, "supervisor starting");
         let end = self.drive(&mut run).await?;
@@ -252,8 +268,12 @@ impl Supervisor {
     /// Leave the branch at the last checkpoint, reject what the unfinished
     /// round proposed, and record the final state.
     async fn hand_back(&self, run: &Run, end: End) -> Result<TaskState> {
-        let (git, sha) = (self.git.clone(), run.checkpoint.clone());
-        blocking(move || reset_to(&git, &sha)).await?;
+        let (git, sha, base) = (
+            self.git.clone(),
+            run.checkpoint.clone(),
+            run.baseline.clone(),
+        );
+        blocking(move || unwind(&git, base.as_ref(), &sha)).await?;
         let reason = format!("round abandoned: {}", end.reason());
         self.reject_proposed(&run.id, |_| true, &reason).await?;
         let state = match end {
