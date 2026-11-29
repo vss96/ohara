@@ -294,6 +294,22 @@ mod tests {
         assert!(private.join("sub").is_dir(), "pre-existing dir kept");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_file_names_are_removed_too() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, git) = ignoring_repo();
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("old.txt"), "keep").unwrap();
+        let base = Baseline::take(&git).unwrap();
+        let bad = private.join(std::ffi::OsStr::from_bytes(b"bad\xff.txt"));
+        std::fs::write(&bad, "x").unwrap();
+        base.remove_new_ignored(&git).unwrap();
+        assert!(!bad.exists(), "a non-UTF-8 name must not survive cleanup");
+        assert!(private.join("old.txt").exists());
+    }
+
     #[test]
     fn cache_dirs_are_neither_walked_nor_touched() {
         let (dir, git) = ignoring_repo();
