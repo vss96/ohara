@@ -14,12 +14,19 @@ use std::path::PathBuf;
 /// (or `$USERPROFILE/.ohara` on Windows). Returns `OhraError::Config`
 /// if no suitable home directory is set.
 pub fn ohara_home() -> Result<PathBuf> {
-    if let Ok(s) = std::env::var("OHARA_HOME") {
+    let user = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok();
+    home_from(std::env::var("OHARA_HOME").ok(), user)
+}
+
+/// [`ohara_home`] from explicit values (no environment access): `ohara_home`
+/// (`$OHARA_HOME`) wins, else `<user_home>/.ohara`.
+fn home_from(ohara_home: Option<String>, user_home: Option<String>) -> Result<PathBuf> {
+    if let Some(s) = ohara_home {
         return Ok(PathBuf::from(s));
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| OhraError::Config("HOME or USERPROFILE not set".into()))?;
+    let home = user_home.ok_or_else(|| OhraError::Config("HOME or USERPROFILE not set".into()))?;
     Ok(PathBuf::from(home).join(".ohara"))
 }
 
@@ -40,6 +47,16 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn relative_ohara_home_is_made_absolute() {
+        let p = home_from(Some("rel/ohara".into()), None).unwrap();
+        assert!(p.is_absolute(), "{}", p.display());
+        assert!(p.ends_with("rel/ohara"));
+        let p = home_from(None, Some("/h".into())).unwrap();
+        assert_eq!(p, PathBuf::from("/h/.ohara"));
+        assert!(home_from(None, None).is_err());
     }
 
     #[test]
