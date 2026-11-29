@@ -333,6 +333,31 @@ mod tests {
     }
 
     #[test]
+    fn inline_defuses_urls_issue_refs_and_closing_keywords() {
+        let hostile = "closes https://github.com/o/r/issues/3, Fixes GH-12, resolved #7, \
+                       fix o/r#9 and gh-5 see http://x.test";
+        let out = inline(hostile, 400);
+        assert!(!out.contains("://"), "{out}");
+        for (i, _) in out.char_indices() {
+            let rest = &out[i..];
+            let lower = rest.to_lowercase();
+            assert!(
+                !(lower.starts_with("gh-") && rest[3..].starts_with(|c: char| c.is_ascii_digit())),
+                "{out}"
+            );
+        }
+        for kw in ["close", "fix", "resolve"] {
+            let live = out.to_lowercase().match_indices(kw).any(|(i, _)| {
+                let after = out[i..].split_whitespace().nth(1).unwrap_or_default();
+                after.starts_with('#')
+                    || after.contains("://")
+                    || after.to_lowercase().starts_with("gh-")
+            });
+            assert!(!live, "{kw} still live in {out}");
+        }
+    }
+
+    #[test]
     fn summary_marks_rubric_unscored() {
         let t = task(TaskState::Succeeded);
         let rubric = Rubric {
