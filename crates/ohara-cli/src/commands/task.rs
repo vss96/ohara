@@ -108,11 +108,13 @@ where
         .map_err(Into::into)
 }
 
-/// `$OHARA_HOME/tasks/<id>`.
+/// `$OHARA_HOME/tasks/<id>`, always absolute: git runs from the repo while
+/// file operations resolve against the CLI's cwd, so a relative
+/// `OHARA_HOME` would otherwise split the two.
 pub(crate) fn task_dir(id: &TaskId) -> Result<PathBuf> {
-    Ok(ohara_core::paths::ohara_home()?
-        .join("tasks")
-        .join(id.to_string()))
+    let home = std::path::absolute(ohara_core::paths::ohara_home()?)
+        .context("resolving OHARA_HOME against the current directory")?;
+    Ok(home.join("tasks").join(id.to_string()))
 }
 
 /// The task's git worktree.
@@ -284,5 +286,18 @@ pub async fn run(args: Args) -> Result<()> {
             print!("{}", view::render_task(&t, now));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_dir_is_absolute_for_a_relative_ohara_home() {
+        std::env::set_var("OHARA_HOME", "relative-state");
+        let dir = task_dir(&TaskId::new()).unwrap();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(dir.starts_with(std::env::current_dir().unwrap()));
     }
 }
