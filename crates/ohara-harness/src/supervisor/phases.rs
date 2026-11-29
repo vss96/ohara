@@ -105,6 +105,7 @@ impl Supervisor {
             deadline: run.clock.deadline,
             transcript: transcript.clone(),
             model: None,
+            writable_dirs: Vec::new(),
         };
         let step = StepRecord {
             task_id: run.id,

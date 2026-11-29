@@ -10,7 +10,7 @@
 
 mod clock;
 mod deliver;
-mod isolation;
+pub(crate) mod isolation;
 mod phases;
 mod prompt;
 mod records;

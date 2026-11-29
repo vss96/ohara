@@ -15,7 +15,7 @@ const KEEP: [&str; 3] = ["target", "node_modules", ".venv"];
 
 /// What the worktree looked like before a round's build.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct Baseline {
+pub(crate) struct Baseline {
     /// Each metadata file and its content (`None` when missing).
     meta: Vec<(PathBuf, Option<Vec<u8>>)>,
     /// Ignored paths that already existed.
@@ -74,7 +74,7 @@ fn kept(path: &str) -> bool {
 
 impl Baseline {
     /// Snapshot metadata contents and existing ignored paths.
-    pub(super) fn take(git: &Git) -> Result<Self> {
+    pub(crate) fn take(git: &Git) -> Result<Self> {
         let meta = git
             .metadata_files()?
             .into_iter()
@@ -88,7 +88,7 @@ impl Baseline {
 
     /// True when any metadata file differs from the snapshot (a file
     /// replaced by a symlink always counts as changed).
-    pub(super) fn meta_changed(&self) -> Result<bool> {
+    pub(crate) fn meta_changed(&self) -> Result<bool> {
         for (path, before) in &self.meta {
             if !unchanged(before, &current(path)?) {
                 return Ok(true);
@@ -100,7 +100,7 @@ impl Baseline {
     /// Put every metadata file back as snapshotted. Whatever is there now is
     /// removed first (a symlink is removed, never written through) and the
     /// original content is written to a newly created file.
-    pub(super) fn restore_meta(&self) -> Result<()> {
+    pub(crate) fn restore_meta(&self) -> Result<()> {
         for (path, before) in &self.meta {
             let now = current(path)?;
             if unchanged(before, &now) {
@@ -145,7 +145,7 @@ impl Baseline {
 
     /// Remove ignored paths created since the snapshot, except caches on the
     /// keep list. Returns what was removed.
-    pub(super) fn remove_new_ignored(&self, git: &Git) -> Result<Vec<String>> {
+    pub(crate) fn remove_new_ignored(&self, git: &Git) -> Result<Vec<String>> {
         let mut removed = Vec::new();
         for rel in git.ignored_paths()?.difference(&self.ignored) {
             if kept(rel) {

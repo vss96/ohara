@@ -42,6 +42,9 @@ pub struct AgentRequest {
     pub transcript: PathBuf,
     /// Model override for this run.
     pub model: Option<String>,
+    /// Extra directories, outside `cwd`, the agent must be able to write
+    /// (honored by runtimes that sandbox writes, e.g. codex).
+    pub writable_dirs: Vec<PathBuf>,
 }
 
 /// How an agent run ended.

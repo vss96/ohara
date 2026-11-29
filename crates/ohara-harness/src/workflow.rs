@@ -22,6 +22,7 @@ const STARTERS: [(&str, &str); 3] = [
 
 /// The default contract pieces a workflow contributes to a task.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractTemplate {
     /// Paths agents may never change.
     #[serde(default)]
@@ -249,5 +250,19 @@ mod tests {
         assert!(err.to_string().contains("workflow x"), "{err}");
         let zero = Workflow::parse("x", "description = \"d\"\ndefault_budget_minutes = 0\n");
         assert!(zero.is_err());
+    }
+
+    #[test]
+    fn typos_in_nested_tables_are_errors() {
+        let head = "description = \"d\"\ndefault_budget_minutes = 5\n";
+        let bad = [
+            "[contract]\nprotected_path = [\"ci/\"]\n",
+            "[[contract.script]]\nname = \"t\"\nrun = [\"x\"]\nkind = \"test\"\nrequired_test = [\"a\"]\n",
+            "[[contract.rubric]]\nid = \"r\"\ncriterion = \"c\"\npass_mark = 1\nscale_max = 2\npass_marks = 3\n",
+        ];
+        for tail in bad {
+            let err = Workflow::parse("x", &format!("{head}{tail}")).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{tail}: {err}");
+        }
     }
 }
