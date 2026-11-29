@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 pub(super) const TASK_COLS: &str = "id, outcome, workflow, repo_root, base_sha, branch, state, \
      deadline_ms, cost_ceiling, cost_spent, contract_hash, heartbeat_ms, round, created_ms, \
-     finished_ms, detail, push";
+     finished_ms, detail, push, source_branch";
 
 pub(super) const STEP_COLS: &str = "task_id, round, seq, role, runtime, model, state, started_ms, \
      finished_ms, head_sha, cost, failover_from, transcript, summary";
@@ -116,6 +116,7 @@ pub(super) fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskRecord> {
         finished_at: opt(r, 14, from_ms)?,
         detail: r.get(15)?,
         push: r.get(16)?,
+        source_branch: r.get(17)?,
     })
 }
 

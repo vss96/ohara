@@ -32,6 +32,7 @@ fn task(created_ms: i64) -> TaskRecord {
         finished_at: None,
         detail: None,
         push: false,
+        source_branch: Some("feature/x".into()),
     }
 }
 

@@ -196,6 +196,10 @@ pub(crate) async fn draft_in(
         )));
     }
     let head = git.head()?;
+    // The branch the worktree was created on: a switch away from it, even to
+    // a branch at the same commit, is a change, and cleanup re-attaches it
+    // before resetting so no other branch is ever reset.
+    let owned = git.head_ref()?;
     let baseline = Baseline::take(&git)?;
     let scratch = task_dir.join("draft");
     std::fs::create_dir_all(&scratch)?;
@@ -245,7 +249,7 @@ pub(crate) async fn draft_in(
     // A failed attempt may have dirtied the worktree or left a partial draft;
     // each fallback attempt starts from the clean pre-run state.
     let reset = || {
-        crate::supervisor::unwind(&git, Some(&baseline), &head)?;
+        crate::supervisor::unwind(&git, Some(&baseline), owned.as_deref(), &head)?;
         match std::fs::remove_file(&draft_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -263,9 +267,10 @@ pub(crate) async fn draft_in(
     let stray_ignored = !baseline.remove_new_ignored(&git)?.is_empty();
     let dirty = meta_dirty
         || git.head()? != head
+        || git.head_ref()? != owned
         || git.status_porcelain()?.trim() != ""
         || !git.hidden_files()?.is_empty();
-    crate::supervisor::reset_to(&git, &head)?;
+    crate::supervisor::reset_to(&git, owned.as_deref(), &head)?;
     let modified = dirty || stray_ignored;
     let (outcome, _) = ran?;
 
@@ -411,6 +416,7 @@ mod tests {
             finished_at: None,
             detail: None,
             push: false,
+            source_branch: None,
         }
     }
 
@@ -688,6 +694,30 @@ scale_max = 10
         )
         .await;
         assert!(!cwd.path().join("evil.txt").exists(), "evil.txt survived");
+        let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
+        assert!(detail.contains("modified"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn drafting_branch_switch_at_same_sha_is_detected_and_undone() {
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let before = crate::git::Git::new(cwd.path()).head_ref().unwrap();
+        let (runner, _) = runner_with(Some(VALID), AgentStatus::Completed, |req| {
+            let g = crate::git::Git::new(&req.cwd);
+            g.run(&["switch", "-q", "-c", "elsewhere"]).unwrap();
+        });
+        let store = MemStore::default();
+        draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+        let after = crate::git::Git::new(cwd.path()).head_ref().unwrap();
+        assert_eq!(after, before, "HEAD is back on the task branch");
         let detail = store.updated.lock().unwrap()[0].detail.clone().unwrap();
         assert!(detail.contains("modified"), "{detail}");
     }

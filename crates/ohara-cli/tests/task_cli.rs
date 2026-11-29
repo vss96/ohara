@@ -1129,6 +1129,7 @@ fn task_for_view() -> TaskRecord {
         finished_at: None,
         detail: None,
         push: false,
+        source_branch: None,
     }
 }
 

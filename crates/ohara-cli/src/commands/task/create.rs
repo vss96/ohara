@@ -152,13 +152,16 @@ pub async fn create(
     };
     let workflow = Workflow::load(&opts.workflow)?;
     let repo = opts.repo.clone();
-    let (top, base_sha, dirty) = blocking(move || {
+    let (top, base_sha, dirty, source_branch) = blocking(move || {
         let probe = Git::new(&repo);
         let top = PathBuf::from(probe.run(&["rev-parse", "--show-toplevel"])?.trim());
         let git = Git::new(&top);
         let base = git.head()?;
         let dirty = !git.status_porcelain()?.trim().is_empty();
-        Ok::<_, ohara_harness::Error>((top, base, dirty))
+        let source = git
+            .head_ref()?
+            .and_then(|r| r.strip_prefix("refs/heads/").map(str::to_string));
+        Ok::<_, ohara_harness::Error>((top, base, dirty, source))
     })
     .await
     .with_context(|| {
@@ -195,6 +198,7 @@ pub async fn create(
         finished_at: None,
         detail: for_budget.map(|d| encode_for(d, None)),
         push: opts.push,
+        source_branch,
     };
     store.create_task(&task).await?;
     match build(store, runner, &task, &workflow, top.clone(), for_budget).await {

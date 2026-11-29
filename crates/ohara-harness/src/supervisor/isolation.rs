@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::git_config::{restore_sensitive, sensitive_entries, Entry};
 use crate::error::{Error, Result};
 use crate::git::Git;
 
@@ -20,6 +21,11 @@ const KEEP: [&str; 3] = ["target", "node_modules", ".venv"];
 pub(crate) struct Baseline {
     /// Each metadata file and its content (`None` when missing).
     meta: Vec<(PathBuf, Option<Vec<u8>>)>,
+    /// For each config file among `meta`: its execution-relevant entries
+    /// (`None` when git could not parse it). Only these are compared and
+    /// restored, so the user's own edits to the shared config survive.
+    #[serde(default)]
+    config: Vec<(PathBuf, Option<Vec<Entry>>)>,
     /// Ignored paths that already existed: files, plus directories as `dir/`.
     ignored: BTreeSet<Vec<u8>>,
 }
@@ -60,6 +66,12 @@ fn unchanged(before: &Option<Vec<u8>>, now: &Current) -> bool {
         Current::File(bytes) => same(before, &Some(bytes.clone())),
         Current::Other => false,
     }
+}
+
+/// True for a git config file (`config`, `config.worktree`).
+fn is_config(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("config"))
 }
 
 /// A missing file counts as empty.
@@ -212,29 +224,61 @@ impl Baseline {
             .into_iter()
             .map(|p| read_opt(&p).map(|c| (p, c)))
             .collect::<Result<Vec<_>>>()?;
+        let config = meta
+            .iter()
+            .filter(|(p, _)| is_config(p))
+            .map(|(p, _)| (p.clone(), sensitive_entries(p)))
+            .collect();
         Ok(Self {
             meta,
+            config,
             ignored: ignored_entries(git)?,
         })
     }
 
-    /// True when any metadata file differs from the snapshot (a file
+    /// The snapshotted sensitive entries of config file `path`, when it is
+    /// one and both then and now parse: `Some((before, now))`.
+    fn config_entries(&self, path: &Path, now: &Current) -> Option<(Vec<Entry>, Vec<Entry>)> {
+        if !matches!(now, Current::File(_)) {
+            return None;
+        }
+        let (_, before) = self.config.iter().find(|(p, _)| p == path)?;
+        Some((before.clone()?, sensitive_entries(path)?))
+    }
+
+    /// True when any metadata file differs from the snapshot: `info/exclude`
+    /// by content, a config file by its execution-relevant keys only (a file
     /// replaced by a symlink always counts as changed).
     pub(crate) fn meta_changed(&self) -> Result<bool> {
         for (path, before) in &self.meta {
-            if !unchanged(before, &current(path)?) {
+            let now = current(path)?;
+            let changed = match self.config_entries(path, &now) {
+                Some((was, is)) => was != is,
+                None => !unchanged(before, &now),
+            };
+            if changed {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Put every metadata file back as snapshotted. Whatever is there now is
-    /// removed first (a symlink is removed, never written through) and the
+    /// Put every metadata file back as snapshotted. A config file that
+    /// still parses gets only its execution-relevant keys restored (see
+    /// `git_config`); anything else is replaced whole: whatever is there now
+    /// is removed first (a symlink is removed, never written through) and the
     /// original content is written to a newly created file.
     pub(crate) fn restore_meta(&self) -> Result<()> {
         for (path, before) in &self.meta {
             let now = current(path)?;
+            if let Some((was, is)) = self.config_entries(path, &now) {
+                // A config file that still parses: put back only its
+                // execution-relevant keys, never the user's other edits.
+                if was != is {
+                    restore_sensitive(path, &is, &was)?;
+                }
+                continue;
+            }
             if unchanged(before, &now) {
                 continue;
             }

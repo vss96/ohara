@@ -137,6 +137,49 @@ fn choose_naming(
     Ok((Naming::Nested, None))
 }
 
+/// Where the first draft PR goes, or why nothing may be pushed.
+///
+/// `--push` publishes only work built on a commit `origin` already has:
+/// otherwise pushing increment 1 would also publish the user's unpushed
+/// commits below it. The PR targets the remote branch that contains the
+/// base: the source branch's upstream if it has one there, else the
+/// remote's default branch, else any other remote branch that does.
+fn pr_base(git: &Git, task: &TaskRecord) -> std::result::Result<String, String> {
+    let listed = git.run(&[
+        "for-each-ref",
+        "--contains",
+        &task.base_sha,
+        "--format=%(refname:short)",
+        "refs/remotes/origin/",
+    ]);
+    let own = format!("origin/{}", task.branch);
+    let holders: Vec<String> = listed
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && *r != "origin/HEAD" && !r.starts_with(&own))
+        .map(str::to_string)
+        .collect();
+    if holders.is_empty() {
+        let short = &task.base_sha[..task.base_sha.len().min(12)];
+        return Err(format!(
+            "not pushed: the task's base commit {short} is not on origin, so pushing would also publish your unpushed commits; push the base first, then run the commands"
+        ));
+    }
+    let upstream = task.source_branch.as_deref().and_then(|b| {
+        let spec = format!("{b}@{{upstream}}");
+        git.run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", &spec])
+            .ok()
+    });
+    let default = git.default_branch().map(|d| format!("origin/{d}"));
+    let pick = [upstream.map(|u| u.trim().to_string()), default]
+        .into_iter()
+        .flatten()
+        .find(|r| holders.contains(r))
+        .unwrap_or_else(|| holders[0].clone());
+    Ok(pick.strip_prefix("origin/").unwrap_or(&pick).to_string())
+}
+
 /// Only `github.com` over https, `ssh://` or scp-style (`git@github.com:o/r`)
 /// counts; look-alike hosts (`evil-github.com`, `github.com.evil`) do not.
 fn is_github(url: &str) -> bool {
@@ -250,10 +293,12 @@ fn commands(branch: &str, base: &str, title: &str, body: &str) -> [(&'static str
 /// kept, `ohara/<id>-<n>`; each [`Delivery::note`] says why.
 ///
 /// With [`PrMode::LocalOnly`], or a task created without `--push`, or no
-/// GitHub `origin`, nothing leaves the machine: each [`Delivery`] carries the
-/// exact `git push` / `gh pr create --draft` commands to run. Otherwise each
-/// branch is pushed and a draft PR is opened against the previous branch (the
-/// first against the remote's default branch). A failed push or `gh` call is
+/// GitHub `origin`, or a base commit `origin` does not have yet, nothing
+/// leaves the machine: each [`Delivery`] carries the exact `git push` / `gh pr
+/// create --draft` commands to run (and, for an unpushed base, a note saying
+/// why). Otherwise each branch is pushed and a draft PR is opened against the
+/// previous branch (the first against the remote branch holding the base:
+/// the source branch's upstream, else the default branch). A failed push or `gh` call is
 /// logged and leaves that delivery's commands for the user. Re-running is
 /// idempotent.
 pub fn publish(
@@ -279,8 +324,8 @@ pub fn publish_with(
     let Some(last) = increments.last() else {
         return Ok(Vec::new());
     };
-    let (naming, note) = choose_naming(git, task, last)?;
-    let github = pr == PrMode::Draft
+    let (naming, mut note) = choose_naming(git, task, last)?;
+    let mut github = pr == PrMode::Draft
         && task.push
         && git.remote_url("origin").is_some_and(|url| is_github(&url));
     let notes = git
@@ -289,6 +334,19 @@ pub fn publish_with(
         .map(|dir| dir.join("handback.txt"))
         .unwrap_or_default();
     let mut base = git.default_branch().unwrap_or_else(|| "main".to_string());
+    if github {
+        match pr_base(git, task) {
+            Ok(b) => base = b,
+            Err(why) => {
+                tracing::warn!(task = %task.id, "{why}");
+                github = false;
+                note = Some(match note {
+                    Some(n) => format!("{n}; {why}"),
+                    None => why,
+                });
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut pushing = github;
     for inc in increments {

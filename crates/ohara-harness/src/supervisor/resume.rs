@@ -23,7 +23,8 @@ fn latest_checkpoint(steps: &[StepRecord]) -> Option<String> {
 }
 
 impl Supervisor {
-    /// Get the task ready to (re)start and return `(round, checkpoint)`.
+    /// Get the task ready to (re)start and return `(round, checkpoint,
+    /// head)`, `head` being the ref checkpoints advance (see `Run::head`).
     ///
     /// 1. Steps left `Running` (a crashed supervisor) become `Aborted`.
     /// 2. The checkpoint is the newest committed build step's `head_sha`,
@@ -37,7 +38,7 @@ impl Supervisor {
         &self,
         task: &TaskRecord,
         task_dir: &Path,
-    ) -> Result<(u32, String)> {
+    ) -> Result<(u32, String, Option<String>)> {
         self.abort_running(&task.id, |_| true, "supervisor interrupted")
             .await?;
         let steps = self.store.list_steps(&task.id).await?;
@@ -52,13 +53,26 @@ impl Supervisor {
         .await?;
         // A round cut short (crash, Ctrl-C) never ran its unwind: restore its
         // git metadata and drop its new ignored files before resetting.
+        // The harness works on the task branch while it exists; once an
+        // earlier hand-back replaced it with increment branches, detached.
+        let branch = format!("refs/heads/{}", task.branch);
         let (git, sha, saved) = (
             self.git.clone(),
             checkpoint.clone(),
             task_dir.join(BASELINE_FILE),
         );
-        blocking(move || unwind(&git, Baseline::load(&saved)?.as_ref(), &sha)).await?;
-        Ok((round, checkpoint))
+        let head = blocking(move || {
+            let head = git.resolve(&branch).map(|_| branch);
+            unwind(
+                &git,
+                Baseline::load(&saved)?.as_ref(),
+                head.as_deref(),
+                &sha,
+            )?;
+            Ok(head)
+        })
+        .await?;
+        Ok((round, checkpoint, head))
     }
 }
 

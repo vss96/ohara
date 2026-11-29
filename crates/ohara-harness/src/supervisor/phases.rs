@@ -124,14 +124,15 @@ impl Supervisor {
             transcript,
             summary: None,
         };
-        let (git, checkpoint, base) = (
+        let (git, checkpoint, base, head) = (
             self.git.clone(),
             run.checkpoint.clone(),
             run.baseline.clone(),
+            run.head.clone(),
         );
         // A failover attempt starts from the unwound round, never from the
         // previous attempt's metadata or ignored files.
-        let reset = move || unwind(&git, base.as_ref(), &checkpoint);
+        let reset = move || unwind(&git, base.as_ref(), head.as_deref(), &checkpoint);
         let limit = run.clock.build_limit(Utc::now());
         let ran = tokio::time::timeout(
             limit,
@@ -190,12 +191,7 @@ impl Supervisor {
     /// and note it on the builder step.
     async fn discard_round(&self, run: &Run, reason: &str) -> Result<()> {
         tracing::info!(task = %run.id, round = run.round, reason, "round discarded");
-        let (git, sha, base) = (
-            self.git.clone(),
-            run.checkpoint.clone(),
-            run.baseline.clone(),
-        );
-        blocking(move || unwind(&git, base.as_ref(), &sha)).await?;
+        self.unwind_round(run).await?;
         let round = run.round;
         self.reject_proposed(&run.id, |d| d.round == round, reason)
             .await?;
@@ -224,6 +220,17 @@ impl Supervisor {
             run.next_round();
             return Ok(Next::To(Phase::Build));
         }
+        // A `git switch` / `checkout` moved HEAD off the harness's own ref:
+        // committing there would write to a branch the harness does not own.
+        let git = self.git.clone();
+        let now = blocking(move || git.head_ref()).await?;
+        if now != run.head {
+            let at = now.unwrap_or_else(|| "a detached commit".into());
+            self.discard_round(run, &format!("guard: HEAD left the task branch (now {at})"))
+                .await?;
+            run.next_round();
+            return Ok(Next::To(Phase::Build));
+        }
         let (git, contract, from) = (
             self.git.clone(),
             run.contract.clone(),
@@ -246,15 +253,21 @@ impl Supervisor {
         Ok(Next::To(Phase::Build))
     }
 
-    /// Commit: make the checkpoint commit, verify it holds exactly the
-    /// guarded work, and record it on the builder step (`head_sha`), which
-    /// is where resume finds it.
+    /// Commit: make the checkpoint a harness commit of the guarded tree on
+    /// top of the previous checkpoint (`commit-tree`), so commits the agent
+    /// made itself never become checkpoint history, and advance the task
+    /// branch to it with a compare-and-set `update-ref`. Then verify it holds
+    /// exactly the guarded work and record it on the builder step
+    /// (`head_sha`), which is where resume finds it.
     pub(super) async fn commit_round(&self, run: &mut Run) -> Result<Next> {
         let message = format!("ohara: round {}", run.round);
         let git = self.git.clone();
         let guarded = run.tree.clone().unwrap_or_default();
+        let (parent, head) = (run.checkpoint.clone(), run.head.clone());
         let (sha, problem) = blocking(move || {
-            let sha = git.commit_all(&message)?;
+            let tip = git.resolve("HEAD");
+            let sha = git.commit_tree(&guarded, &parent, &message)?;
+            git.advance(head.as_deref(), &sha, tip.as_deref())?;
             let problem = untrusted_commit(&git, &sha, &guarded)?;
             Ok((sha, problem))
         })
@@ -359,12 +372,7 @@ impl Supervisor {
         // Scripts and assumption checks ran builder-authored code: undo
         // metadata edits and new ignored files, so the next round (and its
         // baseline) starts clean.
-        let (git, sha, base) = (
-            self.git.clone(),
-            run.checkpoint.clone(),
-            run.baseline.clone(),
-        );
-        blocking(move || unwind(&git, base.as_ref(), &sha)).await?;
+        self.unwind_round(run).await?;
         run.last_check = Some(saved);
         if report.satisfied {
             return Ok(Next::To(Phase::HandBack));

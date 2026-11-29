@@ -146,6 +146,7 @@ mod tests {
             finished_at: None,
             detail: None,
             push: false,
+            source_branch: None,
         }
     }
 

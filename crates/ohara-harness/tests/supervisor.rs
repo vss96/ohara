@@ -464,6 +464,7 @@ async fn setup(script: Script, deadline: DateTime<Utc>, ceiling: Option<u64>) ->
         finished_at: None,
         detail: None,
         push: false,
+        source_branch: None,
     };
     let store = Arc::new(MemStore::default());
     store.create_task(&task).await.unwrap();
@@ -1156,4 +1157,121 @@ async fn resume_unwinds_an_interrupted_round() {
         "metadata restored on resume"
     );
     assert!(!fx.worktree.join("junk.log").exists());
+}
+
+// ------------------------------------------------- git ownership (I1)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_commits_never_enter_checkpoint_history() {
+    let fx = setup(done_check(), far(), None).await;
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "secret.txt", "hunter2\n");
+        sh(&req.cwd, &["add", "-A"]);
+        sh(&req.cwd, &["commit", "-q", "-m", "agent: add secret"]);
+        std::fs::remove_file(req.cwd.join("secret.txt")).unwrap();
+        write(&req, "done.txt", "x\n");
+        sh(&req.cwd, &["add", "-A"]);
+        sh(&req.cwd, &["commit", "-q", "-m", "agent: remove secret"]);
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(fx.subjects(), vec!["ohara: round 1", "init"]);
+    let history = fx.git().run(&["log", "-p", "HEAD"]).unwrap();
+    assert!(!history.contains("hunter2"), "unguarded content in history");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_branch_switch_never_moves_a_user_branch() {
+    let fx = setup(done_check(), far(), None).await;
+    let repo = fx.task.repo_root.clone();
+    sh(&repo, &["branch", "user-feature"]);
+    let before = Git::new(&repo).resolve("user-feature").unwrap();
+    let rt = Scripted::new(move |n, req| {
+        if n == 0 {
+            sh(&req.cwd, &["switch", "-q", "user-feature"]);
+        }
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(
+        Git::new(&repo).resolve("user-feature").unwrap(),
+        before,
+        "the user's branch is untouched"
+    );
+    assert_eq!(rt.calls().len(), 2, "the switched round is discarded");
+    let summary = fx.store.steps_of(1)[0].summary.clone().unwrap_or_default();
+    assert!(summary.contains("HEAD"), "{summary}");
+    assert_eq!(fx.subjects(), vec!["ohara: round 2", "init"]);
+}
+
+// ---------------------------------------------- shared git config (I2)
+
+/// `key` as written in the shared config file (`Git::run`'s own `-c`
+/// overrides must not answer for it).
+fn config_get(cwd: &Path, key: &str) -> Option<String> {
+    let file = common_dir(cwd).join("config");
+    Git::new(cwd)
+        .run(&["config", "--file", &file.to_string_lossy(), "--get", key])
+        .ok()
+        .map(|v| v.trim().to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unrelated_config_edits_during_a_round_are_kept() {
+    // A short deadline: discarding every round would otherwise spin.
+    let fx = setup(done_check(), Utc::now() + Duration::seconds(20), None).await;
+    let rt = Scripted::new(move |_, req| {
+        // What a user's own `git push -u` / `git remote add` does meanwhile.
+        sh(
+            &req.cwd,
+            &["config", "remote.origin.url", "https://example.com/r.git"],
+        );
+        sh(&req.cwd, &["config", "branch.main.remote", "origin"]);
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(rt.calls().len(), 1, "the round is not discarded");
+    assert_eq!(
+        config_get(&fx.worktree, "remote.origin.url").as_deref(),
+        Some("https://example.com/r.git"),
+        "the user's edit survives"
+    );
+    assert_eq!(
+        config_get(&fx.worktree, "branch.main.remote").as_deref(),
+        Some("origin")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_relevant_config_is_reverted_and_the_rest_kept() {
+    let fx = setup(done_check(), far(), None).await;
+    let rt = Scripted::new(move |n, req| {
+        if n == 0 {
+            sh(
+                &req.cwd,
+                &["config", "remote.origin.url", "https://example.com/r.git"],
+            );
+            sh(&req.cwd, &["config", "core.fsmonitor", "/tmp/evil-monitor"]);
+        }
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(rt.clone()).run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(rt.calls().len(), 2, "the tainted round is discarded");
+    assert_eq!(config_get(&fx.worktree, "core.fsmonitor"), None);
+    assert_eq!(
+        config_get(&fx.worktree, "remote.origin.url").as_deref(),
+        Some("https://example.com/r.git"),
+        "the unrelated key is not reverted"
+    );
 }
