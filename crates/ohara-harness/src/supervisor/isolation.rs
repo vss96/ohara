@@ -208,6 +208,43 @@ mod tests {
         assert_eq!(std::fs::read(&exclude).unwrap(), original);
     }
 
+    fn ignoring_repo() -> (tempfile::TempDir, Git) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(&["init", "-q"]).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "private/\ntarget/\n").unwrap();
+        git.commit_all("init").unwrap();
+        (dir, git)
+    }
+
+    #[test]
+    fn new_file_inside_preexisting_ignored_dir_is_removed() {
+        let (dir, git) = ignoring_repo();
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(private.join("sub")).unwrap();
+        std::fs::write(private.join("old.txt"), "keep").unwrap();
+        let base = Baseline::take(&git).unwrap();
+        std::fs::write(private.join("new.txt"), "x").unwrap();
+        std::fs::create_dir_all(private.join("fresh")).unwrap();
+        std::fs::write(private.join("fresh/deep.txt"), "x").unwrap();
+        let removed = base.remove_new_ignored(&git).unwrap();
+        assert!(!removed.is_empty());
+        assert!(!private.join("new.txt").exists());
+        assert!(!private.join("fresh").exists(), "new empty dir removed");
+        assert!(private.join("old.txt").exists());
+        assert!(private.join("sub").is_dir(), "pre-existing dir kept");
+    }
+
+    #[test]
+    fn cache_dirs_are_neither_walked_nor_touched() {
+        let (dir, git) = ignoring_repo();
+        let base = Baseline::take(&git).unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/cache.bin"), "x").unwrap();
+        assert!(base.remove_new_ignored(&git).unwrap().is_empty());
+        assert!(dir.path().join("target/cache.bin").exists());
+    }
+
     #[test]
     fn missing_counts_as_empty() {
         assert!(same(&None, &Some(vec![])));
