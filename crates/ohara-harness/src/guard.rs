@@ -145,36 +145,29 @@ fn evaluate(
 /// worktree `git` is rooted at and not protected already; a tracked symlink
 /// also protects its target. Run at approval, before the contract is frozen,
 /// so the frozen contract (and its hash) carries them and the user sees them
-/// in the approval report. Returns the paths added.
+/// in the approval report. The paths are added glob-escaped, so a name such
+/// as `check[ab].py` matches only itself. Returns the patterns added.
 ///
-/// Fails closed: a git error is an error, never "untracked", and a named
-/// symlink that leads outside the worktree is refused.
+/// Fails closed: a git error is an error, never "untracked", and a script
+/// file reached through a symlinked directory, linked through a chain of
+/// links, linked to a directory or linked outside the worktree is refused.
 pub fn protect_script_files(c: &mut Contract, git: &Git) -> Result<Vec<String>> {
     let root = std::fs::canonicalize(git.cwd())?;
     let covered = glob_set(c.protected_paths.iter().map(|g| normalize_glob(g)))?;
     let mut added: Vec<String> = Vec::new();
     for path in implicit::script_paths(c) {
-        let tracked = git.run_raw(&["ls-files", "-z", "--", &path], None)?;
+        implicit::refuse_linked_dirs(&root, &path)?;
+        let spec = format!(":(literal){path}");
+        let tracked = git.run_raw(&["ls-files", "-z", "--", &spec], None)?;
         let is_tracked = tracked.split(|b| *b == 0).any(|p| p == path.as_bytes());
         if !is_tracked {
             continue;
         }
-        let mut paths = vec![path.clone()];
-        let full = root.join(&path);
-        let is_link = std::fs::symlink_metadata(&full)?.file_type().is_symlink();
-        if is_link {
-            let target = std::fs::canonicalize(&full)?;
-            let inside = target.strip_prefix(&root).map_err(|_| {
-                Error::Guard(format!(
-                    "script file {path} links outside the worktree ({}); refusing to approve",
-                    target.display()
-                ))
-            })?;
-            paths.push(inside.to_string_lossy().into_owned());
-        }
-        for p in paths {
-            if !covered.is_match(&p) && !added.contains(&p) {
-                added.push(p);
+        let target = implicit::link_target(&root, &path)?;
+        for p in std::iter::once(path).chain(target) {
+            let pattern = globset::escape(&p);
+            if !covered.is_match(&p) && !added.contains(&pattern) {
+                added.push(pattern);
             }
         }
     }

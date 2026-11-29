@@ -5,7 +5,10 @@
 //! a crate from the test run, would let it "fix the check" while the frozen
 //! contract's hash stays the same.
 
+use std::path::{Component, Path, PathBuf};
+
 use crate::contract::Contract;
+use crate::error::{Error, Result};
 
 /// Always protected: the contract itself and the harness's own files.
 pub(super) const ALWAYS: [&str; 2] = ["contract.toml", ".ohara/**"];
@@ -86,7 +89,7 @@ pub(super) fn script_paths(c: &Contract) -> Vec<String> {
                 "script changes directory inside `-c`; files it names are protected relative to the worktree root only"
             );
         }
-        out.extend(words.into_iter().filter_map(as_path));
+        out.extend(words.into_iter().filter_map(|w| as_path(w, false)));
         out.extend(
             script
                 .run
@@ -121,12 +124,15 @@ fn exact_words(arg: &str) -> Vec<String> {
     [Some(arg), value]
         .into_iter()
         .flatten()
-        .filter_map(as_path)
+        .filter_map(|w| as_path(w, true))
         .collect()
 }
 
-/// `word` as a repository-relative path, when it looks like one.
-fn as_path(word: &str) -> Option<String> {
+/// `word` as a repository-relative path, when it looks like one. A
+/// `literal` word (an exact argv element) may contain glob characters, which
+/// are part of the file name; in a shell string they are shell globs, so
+/// such a word is skipped.
+fn as_path(word: &str, literal: bool) -> Option<String> {
     let path = word.trim_start_matches("./");
     let looks_like_path = path.contains('/') || path.contains('.');
     let unusable = path.is_empty()
@@ -135,9 +141,83 @@ fn as_path(word: &str) -> Option<String> {
         || path.starts_with('$')
         || path.starts_with('~')
         || path.contains("://")
+        || path.contains('\\')
         || path.split('/').any(|c| c == "..")
-        || path.contains(['*', '?', '[', ']', '{', '}', '\\']);
+        || (!literal && path.contains(['*', '?', '[', ']', '{', '}']));
     (looks_like_path && !unusable).then(|| path.trim_end_matches('/').to_string())
+}
+
+/// Refuse a script file `path` reached through a symlinked directory under
+/// the canonical worktree `root`: git tracks the link, not the file, so the
+/// guard could not hold the file fixed. Checked whether or not `path` is
+/// tracked.
+pub(super) fn refuse_linked_dirs(root: &Path, path: &str) -> Result<()> {
+    let mut at = root.to_path_buf();
+    let parts: Vec<&str> = path.split('/').collect();
+    for dir in parts.iter().take(parts.len().saturating_sub(1)) {
+        at.push(dir);
+        if at.is_symlink() {
+            return refusal(
+                path,
+                format!(
+                    "it is reached through the symlinked directory {}; name its real path",
+                    at.strip_prefix(root).unwrap_or(&at).display()
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn refusal<T>(path: &str, why: String) -> Result<T> {
+    Err(Error::Guard(format!(
+        "script file {path}: {why}; refusing to approve"
+    )))
+}
+
+/// For a tracked script file `path` under the canonical worktree `root`:
+/// its target, relative to `root`, when it is a symlink, else `None`.
+///
+/// Only what the guard can then hold fixed is accepted: a link to another
+/// link (whose middle hop stays editable), a link to a directory and a link
+/// leading outside the worktree are refused.
+pub(super) fn link_target(root: &Path, path: &str) -> Result<Option<String>> {
+    let refuse = |why: String| refusal(path, why);
+    let full = root.join(path);
+    if !std::fs::symlink_metadata(&full)?.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let resolved = std::fs::canonicalize(&full)?;
+    let Ok(inside) = resolved.strip_prefix(root) else {
+        return refuse(format!(
+            "it links outside the worktree ({})",
+            resolved.display()
+        ));
+    };
+    let direct = lexical(full.parent().unwrap_or(root), &std::fs::read_link(&full)?);
+    if resolved != direct {
+        return refuse("it links through another link; point it at the file itself".into());
+    }
+    if resolved.is_dir() {
+        return refuse("it links to a directory".into());
+    }
+    Ok(Some(inside.to_string_lossy().into_owned()))
+}
+
+/// `target` joined onto `base` with `.` and `..` resolved by name only.
+fn lexical(base: &Path, target: &Path) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for part in target.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => out.push(name),
+            Component::RootDir | Component::Prefix(_) => out = PathBuf::from(part.as_os_str()),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -155,10 +235,14 @@ mod tests {
             "https://x.y/z",
             "../outside.py",
             "/abs/path.sh",
-            "*.py",
             "$HOME/x.sh",
         ];
-        let got: Vec<String> = words.iter().filter_map(|w| as_path(w)).collect();
+        let got: Vec<String> = words.iter().filter_map(|w| as_path(w, true)).collect();
         assert_eq!(got, ["check_totals.py", "scripts/check.sh"]);
+        assert_eq!(
+            as_path("check[ab].py", true).as_deref(),
+            Some("check[ab].py")
+        );
+        assert_eq!(as_path("*.py", false), None);
     }
 }
