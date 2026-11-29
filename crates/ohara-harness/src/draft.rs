@@ -15,6 +15,7 @@ use crate::agent::{AgentRequest, AgentStatus};
 use crate::contract::{normalize_glob, Budget, Contract};
 use crate::error::{Error, Result};
 use crate::git::Git;
+use crate::supervisor::isolation::Baseline;
 use crate::workflow::Workflow;
 
 const PROMPT: &str = include_str!("prompts/contract.md");
@@ -178,6 +179,14 @@ pub(crate) async fn draft_in(
     task_dir: &Path,
 ) -> Result<Contract> {
     let template = template_contract(task, wf)?;
+    let scoped;
+    let runner = match &wf.roles {
+        Some(roles) => {
+            scoped = runner.with_roles(roles)?;
+            &scoped
+        }
+        None => runner,
+    };
     let git = Git::new(cwd);
     git.ensure_own_toplevel()?;
     if !git.status_porcelain()?.trim().is_empty() {
@@ -187,6 +196,7 @@ pub(crate) async fn draft_in(
         )));
     }
     let head = git.head()?;
+    let baseline = Baseline::take(&git)?;
     let scratch = task_dir.join("draft");
     std::fs::create_dir_all(&scratch)?;
     let draft_path = scratch.join("contract.draft.toml");
@@ -237,6 +247,8 @@ pub(crate) async fn draft_in(
     let reset = || {
         git.reset_hard(&head)?;
         git.clean()?;
+        baseline.restore_meta()?;
+        baseline.remove_new_ignored(&git)?;
         match std::fs::remove_file(&draft_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -244,12 +256,15 @@ pub(crate) async fn draft_in(
         }
     };
     let ran = runner.run(Role::Contract, req, step, store, reset).await;
-    // Undo anything the final attempt did to the worktree, even if it errored.
-    let modified = git.head()? != head || git.status_porcelain()?.trim() != "";
-    if modified {
-        git.reset_hard(&head)?;
-        git.clean()?;
-    }
+    // Undo anything the final attempt did to the worktree, even if it errored:
+    // tracked and untracked changes, git metadata and new ignored files.
+    let dirty =
+        git.head()? != head || git.status_porcelain()?.trim() != "" || baseline.meta_changed()?;
+    git.reset_hard(&head)?;
+    git.clean()?;
+    baseline.restore_meta()?;
+    let stray_ignored = !baseline.remove_new_ignored(&git)?.is_empty();
+    let modified = dirty || stray_ignored;
     let (outcome, _) = ran?;
 
     let drafted = match outcome.status {

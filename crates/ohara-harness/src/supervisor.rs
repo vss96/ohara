@@ -9,7 +9,7 @@
 //! `Running` by a crashed supervisor is marked `Aborted`.
 
 mod clock;
-mod isolation;
+pub(crate) mod isolation;
 mod phases;
 mod prompt;
 mod records;

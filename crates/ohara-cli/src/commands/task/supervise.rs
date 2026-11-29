@@ -10,6 +10,7 @@ use ohara_core::task::{StateChange, TaskId, TaskRecord, TaskState, TaskStore};
 use ohara_harness::agent::roles::RoleRunner;
 use ohara_harness::git::Git;
 use ohara_harness::supervisor::Supervisor;
+use ohara_harness::workflow::Workflow;
 
 use super::view::heartbeat_is_fresh;
 use super::worktree_path;
@@ -38,6 +39,31 @@ pub async fn supervise(
     supervise_until(store, runner, id, out, ctrl_c).await
 }
 
+/// `runner` with the task's workflow role overrides applied. A workflow that
+/// has since been deleted is skipped with a warning rather than blocking the
+/// task.
+async fn apply_workflow_roles(
+    store: &dyn TaskStore,
+    runner: RoleRunner,
+    id: &TaskId,
+) -> Result<RoleRunner> {
+    let task = store
+        .get_task(id)
+        .await?
+        .with_context(|| format!("no task {id}"))?;
+    let workflow = match Workflow::load(&task.workflow) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(task = %id, error = %e, "workflow unavailable; using global roles");
+            return Ok(runner);
+        }
+    };
+    match &workflow.roles {
+        Some(roles) => Ok(runner.with_roles(roles)?),
+        None => Ok(runner),
+    }
+}
+
 /// [`supervise`], ending early when `cancel` resolves: the supervisor is
 /// dropped (its agent's process group is killed by the runner's drop guard)
 /// and the task is marked `Stopped` with its heartbeat cleared, so
@@ -50,6 +76,7 @@ pub async fn supervise_until(
     cancel: impl std::future::Future<Output = ()>,
 ) -> Result<TaskRecord> {
     let git = Git::new(worktree_path(id)?);
+    let runner = apply_workflow_roles(&*store, runner, id).await?;
     writeln!(
         out,
         "task {id}: supervising (Ctrl-C or `ohara task stop {id}` to stop)"
