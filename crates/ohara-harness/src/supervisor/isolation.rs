@@ -409,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn nested_cache_inside_new_ignored_dir_is_kept() {
+        let (dir, git) = ignoring_repo();
+        let base = Baseline::take(&git).unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(private.join("pkg/node_modules")).unwrap();
+        std::fs::write(private.join("pkg/node_modules/x"), "x").unwrap();
+        std::fs::write(private.join("other.txt"), "x").unwrap();
+        std::fs::write(private.join("pkg/stray.txt"), "x").unwrap();
+        base.remove_new_ignored(&git).unwrap();
+        assert!(private.join("pkg/node_modules/x").exists());
+        assert!(!private.join("other.txt").exists());
+        assert!(!private.join("pkg/stray.txt").exists());
+    }
+
+    #[test]
+    fn leftover_non_cache_beside_nested_cache_is_not_cache_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(pkg.join("node_modules")).unwrap();
+        assert!(only_caches_remain(dir.path()));
+        std::fs::write(pkg.join("stray.txt"), "x").unwrap();
+        assert!(!only_caches_remain(dir.path()));
+        std::fs::remove_file(pkg.join("stray.txt")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", pkg.join("link")).unwrap();
+        assert!(!only_caches_remain(dir.path()), "a symlink is not a cache");
+    }
+
+    #[test]
     fn missing_counts_as_empty() {
         assert!(same(&None, &Some(vec![])));
         assert!(!same(&None, &Some(b"x".to_vec())));
