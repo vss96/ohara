@@ -138,7 +138,7 @@ impl Workflow {
         let path = dir.join(format!("{name}.toml"));
         let text = std::fs::read_to_string(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                return Error::Config(format!("no workflow named {name:?} in {}", dir.display()));
+                return Error::NotFound(format!("no workflow named {name:?} in {}", dir.display()));
             }
             Error::Io(e)
         })?;
@@ -225,6 +225,7 @@ mod tests {
         let dir = home.path().join("workflows");
         let err = Workflow::load_from(&dir, "nope").unwrap_err();
         assert!(err.to_string().contains("no workflow named"), "{err}");
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
         for bad in ["", "../x", "a/b", "a.b"] {
             assert!(Workflow::load_from(&dir, bad).is_err(), "{bad:?}");
         }
