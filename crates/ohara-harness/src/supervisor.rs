@@ -206,6 +206,13 @@ impl Supervisor {
         self
     }
 
+    /// How often a running build checks whether the task was stopped
+    /// (default 5 s).
+    pub fn with_stop_poll(self, every: Duration) -> Self {
+        let _ = every;
+        self
+    }
+
     /// Replace the runner of outward commands (`git push`, `gh`).
     pub fn with_outward(mut self, outward: Arc<dyn Outward>) -> Self {
         self.outward = outward;

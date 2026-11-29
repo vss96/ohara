@@ -1291,3 +1291,33 @@ async fn running_task_without_a_frozen_contract_is_aborted_not_stuck() {
     assert_eq!(t.heartbeat_at, None);
     assert!(t.detail.unwrap_or_default().contains("frozen contract"));
 }
+
+// --------------------------------------------- stop during a build (I7)
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_a_long_build_is_seen_within_seconds() {
+    let fx = setup(done_check(), far(), None).await;
+    let (store, id) = (fx.store.clone(), fx.task.id);
+    let rt = Scripted::new(move |_, req| {
+        write(&req, "done.txt", "x\n");
+        let store = store.clone();
+        Box::pin(async move {
+            // `ohara task stop` lands while the builder is busy for hours.
+            store.edit_task(&id, |t| t.state = TaskState::Stopped);
+            std::future::pending::<()>().await;
+            done(None)
+        })
+    });
+    let sup = fx
+        .supervisor(rt.clone())
+        .with_stop_poll(StdDuration::from_millis(100));
+    let state = tokio::time::timeout(StdDuration::from_secs(10), sup.run(&id))
+        .await
+        .expect("stop must end the build promptly")
+        .unwrap();
+
+    assert_eq!(state, TaskState::Stopped);
+    assert_eq!(fx.store.steps_of(1)[0].state, StepState::Aborted);
+    assert!(!fx.worktree.join("done.txt").exists(), "round discarded");
+    assert_eq!(fx.subjects(), vec!["init"]);
+}
