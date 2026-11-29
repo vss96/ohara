@@ -171,7 +171,11 @@ pub async fn run_streaming_env(
             }
             exited = child.wait() => {
                 match exited {
-                    Ok(st) => status = Some(st),
+                    Ok(st) => {
+                        // Reaped: the pid (and group id) may be reused now.
+                        group.disarm();
+                        status = Some(st);
+                    }
                     Err(e) => failure = Some(e.into()),
                 }
                 break;
@@ -205,14 +209,17 @@ pub async fn run_streaming_env(
     }
     let status = match status {
         Some(st) => Some(st),
-        None => tokio::time::timeout(REAP_GRACE, child.wait())
-            .await
-            .ok()
-            .transpose()?,
+        None => {
+            let reaped = tokio::time::timeout(REAP_GRACE, child.wait())
+                .await
+                .ok()
+                .transpose()?;
+            if reaped.is_some() {
+                group.disarm();
+            }
+            reaped
+        }
     };
-    if status.is_some() {
-        group.disarm();
-    }
     log.flush().await?;
     let code = status.and_then(|st| st.code());
     Ok(ProcessExit {
