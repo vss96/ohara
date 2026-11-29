@@ -308,6 +308,17 @@ impl Supervisor {
             // The checkpoint stands; without a check the task cannot go on.
             Err(e) => return Ok(Next::Done(End::Aborted(format!("check failed: {e}")))),
         };
+        // The scripts ran builder-authored code; restore git metadata before
+        // any further git call can execute a planted filter driver.
+        let base = run.baseline.clone();
+        let restored = blocking(move || match &base {
+            Some(b) if b.meta_changed()? => b.restore_meta().map(|()| true),
+            _ => Ok(false),
+        })
+        .await?;
+        if restored {
+            tracing::warn!(task = %run.id, round, "contract scripts changed git metadata (config/exclude); restored it");
+        }
         let task = self.task(&run.id).await?;
         let runtime = run
             .builder

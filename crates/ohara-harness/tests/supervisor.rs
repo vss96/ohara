@@ -846,7 +846,10 @@ async fn contract_script_config_tampering_is_restored() {
 
     assert!(!marker.exists(), "the tampered filter driver never ran");
     let config = std::fs::read_to_string(common_dir(&fx.worktree).join("config")).unwrap();
-    assert!(!config.contains("filter.evil") && !config.contains("[filter"), "{config}");
+    assert!(
+        !config.contains("filter.evil") && !config.contains("[filter"),
+        "{config}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
