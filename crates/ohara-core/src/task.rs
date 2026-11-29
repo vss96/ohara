@@ -192,6 +192,10 @@ pub struct TaskRecord {
     /// branches and open draft PRs. Without it nothing leaves the machine.
     #[serde(default)]
     pub push: bool,
+    /// The branch the user's checkout was on at creation (`None` when it was
+    /// detached). With `--push`, the first draft PR targets its upstream.
+    #[serde(default)]
+    pub source_branch: Option<String>,
 }
 
 /// Which part an agent plays in a step.

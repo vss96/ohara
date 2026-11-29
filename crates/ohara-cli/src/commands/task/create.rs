@@ -195,6 +195,7 @@ pub async fn create(
         finished_at: None,
         detail: for_budget.map(|d| encode_for(d, None)),
         push: opts.push,
+        source_branch: None,
     };
     store.create_task(&task).await?;
     match build(store, runner, &task, &workflow, top.clone(), for_budget).await {

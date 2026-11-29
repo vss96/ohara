@@ -464,6 +464,7 @@ async fn setup(script: Script, deadline: DateTime<Utc>, ceiling: Option<u64>) ->
         finished_at: None,
         detail: None,
         push: false,
+        source_branch: None,
     };
     let store = Arc::new(MemStore::default());
     store.create_task(&task).await.unwrap();

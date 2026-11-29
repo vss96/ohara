@@ -29,6 +29,7 @@ pub(super) fn task(state: TaskState) -> TaskRecord {
         finished_at: Some(Utc::now()),
         detail: None,
         push: false,
+        source_branch: None,
     }
 }
 

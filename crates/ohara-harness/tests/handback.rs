@@ -45,6 +45,7 @@ fn task(id: TaskId, push: bool) -> TaskRecord {
         finished_at: None,
         detail: None,
         push,
+        source_branch: None,
     }
 }
 
@@ -134,6 +135,26 @@ fn stack(git: &Git, base: &str, rounds: &[(u32, String)]) -> Vec<Increment> {
     cut_increments(git, base, rounds, 100).unwrap()
 }
 
+/// Record `base` as already on `origin` (`origin/main`, the default).
+fn on_origin(git: &Git, base: &str) {
+    git.run(&["update-ref", "refs/remotes/origin/main", base])
+        .unwrap();
+    git.run(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ])
+    .unwrap();
+}
+
+/// A `--push` task whose base is the first increment's start.
+fn pushable(id: TaskId, incs: &[Increment]) -> TaskRecord {
+    TaskRecord {
+        base_sha: incs[0].from.clone(),
+        ..task(id, true)
+    }
+}
+
 #[test]
 fn local_only_creates_branches_no_push() {
     let (_d, git, base, rounds) = three_rounds();
@@ -168,11 +189,12 @@ fn each_increment_stacks_on_previous() {
     let (_d, git, base, rounds) = three_rounds();
     git.run(&["remote", "add", "origin", "https://github.com/x/y.git"])
         .unwrap();
+    on_origin(&git, &base);
     let incs = stack(&git, &base, &rounds);
     let id = TaskId::new();
     let low = id.to_string().to_lowercase();
     let rec = Recorder::default();
-    let got = publish(&git, &task(id, true), &incs, PrMode::Draft, &rec).unwrap();
+    let got = publish(&git, &pushable(id, &incs), &incs, PrMode::Draft, &rec).unwrap();
     for pair in got.windows(2) {
         git.run(&[
             "merge-base",
@@ -241,6 +263,7 @@ fn github_task() -> (tempfile::TempDir, Git, Vec<Increment>, TaskId) {
     let (d, git, base, rounds) = three_rounds();
     git.run(&["remote", "add", "origin", "https://github.com/x/y.git"])
         .unwrap();
+    on_origin(&git, &base);
     let incs = stack(&git, &base, &rounds);
     (d, git, incs, TaskId::new())
 }
@@ -252,7 +275,7 @@ fn draft_pr_body_carries_the_summary() {
     let summary = "## Outcome\n\nsummary-marker\n";
     publish_with(
         &git,
-        &task(id, true),
+        &pushable(id, &incs),
         &incs,
         PrMode::Draft,
         &rec,
@@ -271,7 +294,7 @@ fn draft_pr_body_is_capped() {
     let huge = "x".repeat(200_000);
     publish_with(
         &git,
-        &task(id, true),
+        &pushable(id, &incs),
         &incs,
         PrMode::Draft,
         &rec,
@@ -290,7 +313,7 @@ fn draft_pr_body_is_capped() {
 fn draft_pr_text_is_built_by_the_harness() {
     let (_d, git, incs, id) = github_task();
     let rec = Recorder::default();
-    publish(&git, &task(id, true), &incs, PrMode::Draft, &rec).unwrap();
+    publish(&git, &pushable(id, &incs), &incs, PrMode::Draft, &rec).unwrap();
     let calls = rec.calls();
     assert!(calls.iter().all(|c| !c.contains("--fill")), "{calls:?}");
     let gh = &calls[1];
@@ -317,9 +340,17 @@ fn only_real_github_remotes_are_published_to() {
     ] {
         let (_d, git, base, rounds) = three_rounds();
         git.run(&["remote", "add", "origin", url]).unwrap();
+        on_origin(&git, &base);
         let incs = stack(&git, &base, &rounds);
         let rec = Recorder::default();
-        publish(&git, &task(TaskId::new(), true), &incs, PrMode::Draft, &rec).unwrap();
+        publish(
+            &git,
+            &pushable(TaskId::new(), &incs),
+            &incs,
+            PrMode::Draft,
+            &rec,
+        )
+        .unwrap();
         assert_eq!(!rec.calls().is_empty(), expect_calls, "{url}");
     }
 }
@@ -331,7 +362,7 @@ fn failing_push_keeps_commands_and_is_not_an_error() {
         fail_on: Some("push"),
         ..Recorder::default()
     };
-    let got = publish(&git, &task(id, true), &incs, PrMode::Draft, &rec).unwrap();
+    let got = publish(&git, &pushable(id, &incs), &incs, PrMode::Draft, &rec).unwrap();
     assert_eq!(rec.calls().len(), 1, "stops after the first failure");
     assert!(got
         .iter()
@@ -345,7 +376,7 @@ fn gh_output_that_is_not_an_https_url_is_not_recorded() {
         reply: "rm -rf /\n".into(),
         ..Recorder::default()
     };
-    let got = publish(&git, &task(id, true), &incs, PrMode::Draft, &rec).unwrap();
+    let got = publish(&git, &pushable(id, &incs), &incs, PrMode::Draft, &rec).unwrap();
     assert!(got
         .iter()
         .all(|d| d.pr_url.is_none() && !d.commands.is_empty()));
@@ -390,4 +421,57 @@ fn working_branch_elsewhere_falls_back_to_flat_names() {
         "kept"
     );
     assert!(rec.calls().is_empty());
+}
+
+// ------------------------------------------------ outward gating (I10)
+
+#[test]
+fn push_is_refused_when_the_base_is_not_on_origin() {
+    let (_d, git, base, rounds) = three_rounds();
+    git.run(&["remote", "add", "origin", "https://github.com/x/y.git"])
+        .unwrap();
+    // origin holds only an unrelated commit: the base is unpushed work.
+    let empty = git.run_with_stdin(&["mktree"], Some("")).unwrap();
+    let other = git
+        .run(&["commit-tree", empty.trim(), "-m", "elsewhere"])
+        .unwrap();
+    on_origin(&git, other.trim());
+    let incs = stack(&git, &base, &rounds);
+    let rec = Recorder::default();
+    let got = publish(
+        &git,
+        &pushable(TaskId::new(), &incs),
+        &incs,
+        PrMode::Draft,
+        &rec,
+    )
+    .unwrap();
+    assert!(rec.calls().is_empty(), "{:?}", rec.calls());
+    assert!(got.iter().all(|d| !d.commands.is_empty()));
+    let note = got[0].note.clone().unwrap_or_default();
+    assert!(note.contains("not on origin"), "{note}");
+}
+
+#[test]
+fn first_pr_targets_the_source_branch_upstream() {
+    let (_d, git, base, rounds) = three_rounds();
+    git.run(&["remote", "add", "origin", "https://github.com/x/y.git"])
+        .unwrap();
+    on_origin(&git, &base);
+    git.run(&["branch", "feature", &base]).unwrap();
+    git.run(&["update-ref", "refs/remotes/origin/feature", &base])
+        .unwrap();
+    git.run(&["config", "branch.feature.remote", "origin"])
+        .unwrap();
+    git.run(&["config", "branch.feature.merge", "refs/heads/feature"])
+        .unwrap();
+    let incs = stack(&git, &base, &rounds);
+    let rec = Recorder::default();
+    let t = TaskRecord {
+        source_branch: Some("feature".into()),
+        ..pushable(TaskId::new(), &incs)
+    };
+    publish(&git, &t, &incs, PrMode::Draft, &rec).unwrap();
+    let calls = rec.calls();
+    assert!(calls[1].contains("--base feature --head"), "{calls:?}");
 }
