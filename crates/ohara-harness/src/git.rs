@@ -148,6 +148,58 @@ impl Git {
             .map(|r| r.trim().to_string()))
     }
 
+    /// Point `HEAD` back at what the harness owns before it resets: attach
+    /// it to `head` (a full ref such as `refs/heads/ohara/<id>`) or, when
+    /// `head` is `None`, detach it at `sha`. No branch moves here, so a
+    /// following `reset --hard` only ever moves the harness's own ref.
+    pub fn set_head(&self, head: Option<&str>, sha: &str) -> Result<()> {
+        self.ensure_own_toplevel()?;
+        match head {
+            Some(r) => self.run(&["symbolic-ref", "HEAD", r]).map(|_| ()),
+            None => self
+                .run(&["update-ref", "--no-deref", "HEAD", sha])
+                .map(|_| ()),
+        }
+    }
+
+    /// A harness commit of `tree` whose only parent is `parent`
+    /// (`git commit-tree`), returning its id. No ref moves and no hook or
+    /// signing runs.
+    pub fn commit_tree(&self, tree: &str, parent: &str, msg: &str) -> Result<String> {
+        let args = [
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            tree,
+            "-p",
+            parent,
+            "-m",
+            msg,
+        ];
+        Ok(self.run_as_harness(&args, None)?.trim().to_string())
+    }
+
+    /// Move `head` (a full ref, or the detached `HEAD` when `None`) from
+    /// `old` to `new`, failing if it no longer points at `old` (`None`:
+    /// must not exist).
+    pub fn advance(&self, head: Option<&str>, new: &str, old: Option<&str>) -> Result<()> {
+        self.ensure_own_toplevel()?;
+        let old = old.unwrap_or("");
+        let args: Vec<&str> = match head {
+            Some(r) => vec!["update-ref", "-m", "ohara: checkpoint", r, new, old],
+            None => vec![
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "ohara: checkpoint",
+                "HEAD",
+                new,
+                old,
+            ],
+        };
+        self.run(&args).map(|_| ())
+    }
+
     /// `git reset --hard <sha>`.
     pub fn reset_hard(&self, sha: &str) -> Result<()> {
         self.ensure_own_toplevel()?;

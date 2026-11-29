@@ -99,6 +99,10 @@ struct Run {
     round: u32,
     /// Last guarded, committed checkpoint (or the task's base commit).
     checkpoint: String,
+    /// The ref `HEAD` must be attached to (the task branch), or `None` when
+    /// the harness works detached (the branch made way for increments at an
+    /// earlier hand-back). Checkpoints only ever advance this.
+    head: Option<String>,
     /// The previous round's check, fed to the next builder prompt.
     last_check: Option<SavedCheck>,
     /// The final builder step of the current round.
@@ -137,9 +141,12 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| Error::Runtime(format!("blocking task failed: {e}")))?
 }
 
-/// Put the worktree back at `sha`: clear index flags that hide files from
-/// git, reset hard, and remove untracked files (ignored files are kept).
-pub(crate) fn reset_to(git: &Git, sha: &str) -> Result<()> {
+/// Put the worktree back at `sha`: re-point `HEAD` at what the harness owns
+/// (`head`, see [`Git::set_head`]) so an agent's `git switch` can never make
+/// the reset move someone else's branch, clear index flags that hide files
+/// from git, reset hard, and remove untracked files (ignored files are kept).
+pub(crate) fn reset_to(git: &Git, head: Option<&str>, sha: &str) -> Result<()> {
+    git.set_head(head, sha)?;
     let hidden = git.hidden_files()?;
     // `update-index` honours only the last mark flag, so one call per flag.
     let flags: &[&str] = match hidden.is_empty() {
@@ -157,12 +164,17 @@ pub(crate) fn reset_to(git: &Git, sha: &str) -> Result<()> {
 
 /// Undo a round: restore git metadata and drop new ignored files (when a
 /// pre-build baseline exists), then [`reset_to`] the checkpoint.
-pub(crate) fn unwind(git: &Git, baseline: Option<&Baseline>, sha: &str) -> Result<()> {
+pub(crate) fn unwind(
+    git: &Git,
+    baseline: Option<&Baseline>,
+    head: Option<&str>,
+    sha: &str,
+) -> Result<()> {
     if let Some(b) = baseline {
         b.restore_meta()?;
         b.remove_new_ignored(git)?;
     }
-    reset_to(git, sha)
+    reset_to(git, head, sha)
 }
 
 impl Supervisor {
@@ -235,7 +247,7 @@ impl Supervisor {
             .ok_or_else(|| Error::Config("task worktree has no parent directory".into()))?
             .to_path_buf();
         let heartbeat = Heartbeat::start(self.store.clone(), *id, self.heartbeat_every);
-        let (round, checkpoint) = self.prepare(&task, &task_dir).await?;
+        let (round, checkpoint, head) = self.prepare(&task, &task_dir).await?;
         let mut run = Run {
             id: *id,
             clock: Clock::new(&task, &contract),
@@ -245,6 +257,7 @@ impl Supervisor {
             task_dir,
             round,
             checkpoint,
+            head,
             last_check: None,
             builder: None,
             tree: None,
@@ -299,15 +312,21 @@ impl Supervisor {
             .map(End::TimedOut))
     }
 
-    /// Leave the branch at the last checkpoint, reject what the unfinished
-    /// round proposed, and record the final state.
-    async fn hand_back(&self, run: &Run, end: End) -> Result<TaskState> {
-        let (git, sha, base) = (
+    /// [`unwind`] the current round back to the run's checkpoint.
+    async fn unwind_round(&self, run: &Run) -> Result<()> {
+        let (git, sha, base, head) = (
             self.git.clone(),
             run.checkpoint.clone(),
             run.baseline.clone(),
+            run.head.clone(),
         );
-        blocking(move || unwind(&git, base.as_ref(), &sha)).await?;
+        blocking(move || unwind(&git, base.as_ref(), head.as_deref(), &sha)).await
+    }
+
+    /// Leave the branch at the last checkpoint, reject what the unfinished
+    /// round proposed, and record the final state.
+    async fn hand_back(&self, run: &Run, end: End) -> Result<TaskState> {
+        self.unwind_round(run).await?;
         let reason = format!("round abandoned: {}", end.reason());
         self.reject_proposed(&run.id, |_| true, &reason).await?;
         let state = match end {
