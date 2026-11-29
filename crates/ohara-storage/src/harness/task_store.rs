@@ -275,7 +275,8 @@ impl TaskStore for SqliteTaskStore {
         }
         let marks: Vec<String> = (6..values.len() + 1).map(|i| format!("?{i}")).collect();
         let sql = format!(
-            "UPDATE task SET state=?2, finished_ms=?3, detail=COALESCE(?4, detail), \
+            "UPDATE task SET state=?2, finished_ms=?3, \
+             detail=CASE WHEN ?2='running' THEN ?4 ELSE COALESCE(?4, detail) END, \
              heartbeat_ms=COALESCE(?5, heartbeat_ms) WHERE id=?1 AND state IN ({})",
             marks.join(",")
         );
