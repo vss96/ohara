@@ -187,6 +187,9 @@ struct Protection {
     /// Lockfiles, in any case: changing or deleting one is a violation,
     /// creating is not.
     locks: GlobSet,
+    /// The contract's `allow_manifest_edits`: manifests and lockfiles the
+    /// user let the builder change. It never lifts `paths`.
+    allowed: GlobSet,
 }
 
 impl Protection {
@@ -200,13 +203,17 @@ impl Protection {
             paths: glob_set(named, false)?,
             manifests: glob_set(implicit::MANIFESTS.map(str::to_string), true)?,
             locks: glob_set(implicit::LOCKFILES.map(str::to_string), true)?,
+            allowed: glob_set(
+                c.allow_manifest_edits.iter().map(|g| normalize_glob(g)),
+                false,
+            )?,
         })
     }
 
     fn covers(&self, f: &FileChange) -> bool {
-        self.paths.is_match(&f.path)
-            || self.manifests.is_match(&f.path)
-            || (f.before.is_some() && self.locks.is_match(&f.path))
+        let manifest = self.manifests.is_match(&f.path)
+            || (f.before.is_some() && self.locks.is_match(&f.path));
+        self.paths.is_match(&f.path) || (manifest && !self.allowed.is_match(&f.path))
     }
 }
 

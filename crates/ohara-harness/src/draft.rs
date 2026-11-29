@@ -298,12 +298,20 @@ pub(crate) async fn draft_in(
         other => Err(Error::Runtime(format!("contract agent ended {other:?}"))),
     };
     match drafted {
-        Ok(c) if !modified => Ok(Contract {
-            outcome: template.outcome,
-            budget: template.budget,
-            protected_paths: union_protected(&template.protected_paths, c.protected_paths),
-            ..c
-        }),
+        Ok(c) if !modified => {
+            if !c.allow_manifest_edits.is_empty() {
+                tracing::warn!(task = %task.id, allowed = ?c.allow_manifest_edits,
+                    "the draft tried to allow manifest edits; only the user can, at approval");
+            }
+            Ok(Contract {
+                outcome: template.outcome,
+                budget: template.budget,
+                protected_paths: union_protected(&template.protected_paths, c.protected_paths),
+                // Only the user grants manifest edits, at approval.
+                allow_manifest_edits: Vec::new(),
+                ..c
+            })
+        }
         other => {
             let mut parts = vec![FALLBACK_DETAIL.to_string()];
             if modified {
@@ -327,7 +335,10 @@ pub(crate) async fn draft_in(
                     task.id
                 )));
             }
-            Ok(fallback)
+            Ok(Contract {
+                allow_manifest_edits: Vec::new(),
+                ..fallback
+            })
         }
     }
 }

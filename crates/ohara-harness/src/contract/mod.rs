@@ -113,6 +113,20 @@ pub(crate) fn normalize_glob(g: &str) -> String {
     g.trim_end_matches('/').to_string()
 }
 
+/// A path glob from a contract (`what` names the field in errors): not
+/// empty, not the whole tree, and valid.
+fn check_glob(what: &str, g: &str) -> Result<()> {
+    let n = normalize_glob(g);
+    if n.is_empty() || n == "." {
+        return Err(Error::Contract(format!(
+            "invalid contract: {what} {g:?} is empty or matches everything"
+        )));
+    }
+    globset::Glob::new(&n)
+        .map_err(|e| Error::Contract(format!("invalid contract: {what} {g:?}: {e}")))?;
+    Ok(())
+}
+
 impl Contract {
     /// Parse a `contract.toml` document.
     pub fn parse(s: &str) -> Result<Self> {
@@ -125,15 +139,15 @@ impl Contract {
             )));
         }
         for g in &c.protected_paths {
-            let n = normalize_glob(g);
-            if n.is_empty() || n == "." {
+            check_glob("protected path", g)?;
+        }
+        for g in &c.allow_manifest_edits {
+            check_glob("allow_manifest_edits entry", g)?;
+            if matches!(normalize_glob(g).as_str(), "*" | "**") {
                 return Err(Error::Contract(format!(
-                    "invalid contract: protected path {g:?} is empty or matches everything"
+                    "invalid contract: allow_manifest_edits entry {g:?} matches everything; name the manifests"
                 )));
             }
-            globset::Glob::new(&n).map_err(|e| {
-                Error::Contract(format!("invalid contract: protected path {g:?}: {e}"))
-            })?;
         }
         Ok(c)
     }
