@@ -99,6 +99,9 @@ it when it hands back.
 
 ## Stop and resume
 
+Every git command the harness itself runs disables repository hooks and
+fsmonitor, so a hook an agent planted never runs inside the harness.
+
 `ohara task stop <ID>` marks the task `stopped`. A running supervisor
 notices between phases, discards the unfinished round and hands back at
 the last checkpoint. Ctrl-C in the foreground supervisor stops the task at
@@ -111,13 +114,26 @@ marked `stopped` (detail `interrupted`).
 > check for leftover agent processes before resuming.
 
 `ohara task resume <ID>` continues an `interrupted` task (its supervisor
-died) or a `stopped` one whose deadline has not passed. It resets the
-worktree to the newest checkpoint, marks steps the dead supervisor left
+died) or a `stopped` one whose deadline has not passed. It first undoes
+the round that was cut short (git metadata restored, ignored files it
+created removed, from the baseline saved at that round's start), resets
+the worktree to the newest checkpoint, marks steps the dead supervisor left
 running as aborted, and starts a new round; completed rounds are never
 re-run. It refuses any task, stopped or not, whose heartbeat is younger
 than 60 seconds: a stopped supervisor may still be finishing a build. A
 supervisor that handed back cleanly has cleared its heartbeat, so its task
 can be resumed at once.
+
+### Phase 1 limitations
+
+- Ignored files are tracked per path as `git ls-files --directory` reports
+  them, so new files inside a directory that was already ignored before
+  the round (and anything under the kept caches `target/`,
+  `node_modules/`, `.venv/`) are not removed before the check.
+- After Ctrl-C, a heartbeat write already in flight can land just after
+  the supervisor clears it; `resume` may then refuse the task for up to
+  60 seconds.
+- Agents are not sandboxed (see the warning at the top).
 
 ## List and show
 
