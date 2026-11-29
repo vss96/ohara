@@ -286,7 +286,10 @@ pub async fn run(args: Args) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&t)?);
                 return Ok(());
             }
-            print!("{}", view::render_task(&t, now, true, &[]));
+            print!("{}", {
+                let (exists, increments) = view::branch_state(&t);
+                view::render_task(&t, now, exists, &increments)
+            });
             Ok(())
         }
     }

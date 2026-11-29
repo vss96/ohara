@@ -16,7 +16,7 @@ mod prompt;
 mod records;
 mod resume;
 
-pub use deliver::HANDBACK_NOTE;
+pub use deliver::{HANDBACK_BRANCHES, HANDBACK_NOTE};
 
 use std::path::PathBuf;
 use std::sync::Arc;

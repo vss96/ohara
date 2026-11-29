@@ -31,7 +31,7 @@ pub(crate) const SAFE_CONFIG: [&str; 4] = [
 ];
 
 /// Environment variables that would redirect git away from `cwd`.
-const REDIRECT_ENV: [&str; 6] = [
+pub(crate) const REDIRECT_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -451,5 +451,16 @@ mod tests {
             names,
             vec!["b.txt".to_string(), "caf\u{e9} \"x\".txt".to_string()]
         );
+    }
+
+    #[test]
+    fn numstat_counts_text_lines_and_treats_binary_as_zero() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        let first = git.commit_all("first").unwrap();
+        std::fs::write(dir.path().join("t.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.path().join("b.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+        let second = git.commit_all("second").unwrap();
+        assert_eq!(git.diff_numstat(&first, &second).unwrap(), 3);
     }
 }

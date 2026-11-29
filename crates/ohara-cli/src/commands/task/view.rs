@@ -60,17 +60,17 @@ pub fn render_list(tasks: &[TaskRecord], now: DateTime<Utc>) -> String {
 pub fn render_task(
     t: &TaskRecord,
     now: DateTime<Utc>,
-    _working_exists: bool,
-    _increments: &[String],
+    working_exists: bool,
+    increments: &[String],
 ) -> String {
     let mut out = format!(
-        "task:      {}\nstate:     {}\noutcome:   {}\nworkflow:  {}\nrepo:      {}\nbranch:    {}\nbase:      {}\ndeadline:  {}\nround:     {}\ncost:      {} cents\n",
+        "task:      {}\nstate:     {}\noutcome:   {}\nworkflow:  {}\nrepo:      {}\n{}base:      {}\ndeadline:  {}\nround:     {}\ncost:      {} cents\n",
         t.id,
         display_state(t, now),
         t.outcome.0,
         t.workflow,
         t.repo_root.display(),
-        t.branch,
+        branch_lines(t, working_exists, increments),
         t.base_sha,
         t.deadline.0.to_rfc3339(),
         t.round,
@@ -88,9 +88,42 @@ pub fn render_task(
     out
 }
 
-/// One-line description of where a handed-back task's work lives.
+fn branch_lines(t: &TaskRecord, working_exists: bool, increments: &[String]) -> String {
+    let mut out = String::new();
+    if working_exists {
+        out.push_str(&format!("branch:    {}\n", t.branch));
+    }
+    if !increments.is_empty() {
+        out.push_str(&format!("increments: {}\n", increments.join(", ")));
+    }
+    out
+}
+
+/// Where a handed-back task's work lives: its own branch at the last
+/// checkpoint, or (once hand-back replaced it) the increment branches.
 pub fn branch_summary(t: &TaskRecord, working_exists: bool, increments: &[String]) -> String {
-    format!("branch {} is at its last checkpoint", t.branch)
-        + &increments.concat()
-        + &working_exists.to_string()
+    match (increments.is_empty(), working_exists) {
+        (true, _) => format!("branch {} is at its last checkpoint", t.branch),
+        (false, true) => format!(
+            "work is on {} (and kept branch {})",
+            increments.join(", "),
+            t.branch
+        ),
+        (false, false) => format!("work is on {}", increments.join(", ")),
+    }
+}
+
+/// Whether the task's own branch still exists in its repo, and the
+/// increment branches hand-back recorded (empty before any hand-back).
+pub fn branch_state(t: &TaskRecord) -> (bool, Vec<String>) {
+    let exists = ohara_harness::git::Git::new(&t.repo_root)
+        .resolve(&t.branch)
+        .is_some();
+    let listed = super::task_dir(&t.id)
+        .ok()
+        .and_then(|d| {
+            std::fs::read_to_string(d.join(ohara_harness::supervisor::HANDBACK_BRANCHES)).ok()
+        })
+        .unwrap_or_default();
+    (exists, listed.lines().map(str::to_string).collect())
 }

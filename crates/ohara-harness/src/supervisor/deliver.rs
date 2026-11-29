@@ -14,6 +14,10 @@ use crate::handback::{cut_increments, publish, Delivery, PrMode};
 /// under the task directory. The CLI prints it.
 pub const HANDBACK_NOTE: &str = "handback.txt";
 
+/// The increment branch names hand-back created, one per line, so `task
+/// show` can say where the work went once the working branch is replaced.
+pub const HANDBACK_BRANCHES: &str = "branches.txt";
+
 /// Committed checkpoints as `(round, sha)`, oldest first: the newest
 /// `Passed` build step of each round that carries a `head_sha`.
 fn checkpoints(steps: &[ohara_core::task::StepRecord]) -> Vec<(u32, String)> {
@@ -38,6 +42,9 @@ fn checkpoints(steps: &[ohara_core::task::StepRecord]) -> Vec<(u32, String)> {
 
 fn render(deliveries: &[Delivery]) -> String {
     let mut out = String::new();
+    if let Some(why) = deliveries.iter().find_map(|d| d.note.as_ref()) {
+        let _ = writeln!(out, "note: {why}");
+    }
     for d in deliveries {
         match &d.pr_url {
             Some(url) => {
@@ -69,6 +76,7 @@ impl Supervisor {
         if note.is_empty() {
             // Nothing delivered this time: drop an earlier run's note.
             let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(run.task_dir.join(HANDBACK_BRANCHES));
             return;
         }
         if let Err(e) = std::fs::write(path, note) {
@@ -77,6 +85,7 @@ impl Supervisor {
     }
 
     async fn cut_and_publish(&self, run: &Run) -> Result<String> {
+        let branches = run.task_dir.join(HANDBACK_BRANCHES);
         let task: TaskRecord = self.task(&run.id).await?;
         let rounds = checkpoints(&self.store.list_steps(&run.id).await?);
         if rounds.is_empty() {
@@ -100,6 +109,8 @@ impl Supervisor {
             publish(&git, &task, &increments, pr, outward.as_ref())
         })
         .await?;
+        let names: Vec<&str> = deliveries.iter().map(|d| d.branch.as_str()).collect();
+        std::fs::write(branches, names.join("\n") + "\n")?;
         Ok(render(&deliveries))
     }
 }

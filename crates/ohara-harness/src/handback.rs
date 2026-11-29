@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use ohara_core::task::TaskRecord;
 
 use crate::error::{Error, Result};
-use crate::git::{Git, SAFE_CONFIG};
+use crate::git::{Git, REDIRECT_ENV, SAFE_CONFIG};
 
 pub use increments::cut_increments;
 
@@ -64,7 +64,12 @@ pub struct SystemOutward;
 
 impl Outward for SystemOutward {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<String> {
-        let out = Command::new(program)
+        let mut cmd = Command::new(program);
+        // Never let the environment redirect git/gh away from `cwd`.
+        for var in REDIRECT_ENV {
+            cmd.env_remove(var);
+        }
+        let out = cmd
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
@@ -82,55 +87,137 @@ impl Outward for SystemOutward {
     }
 }
 
-/// The task's increment branch `ohara/<id, lowercase>/<n>`.
-fn increment_branch(task: &TaskRecord, n: u32) -> String {
-    format!("ohara/{}/{n}", task.id.to_string().to_lowercase())
+/// How increment branches are named.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    /// `ohara/<id>/<n>`.
+    Nested,
+    /// `ohara/<id>-<n>`, when the working branch `ohara/<id>` must stay.
+    Flat,
 }
 
-/// git cannot hold both `ohara/<id>` and `ohara/<id>/<n>`: when the task's
-/// working branch sits exactly at the last increment, detach the worktree
-/// and drop the branch (the increment branches carry its commits).
-fn free_branch_namespace(git: &Git, task: &TaskRecord, last: &Increment) -> Result<()> {
+fn increment_branch(task: &TaskRecord, n: u32, naming: Naming) -> String {
+    let id = task.id.to_string().to_lowercase();
+    match naming {
+        Naming::Nested => format!("ohara/{id}/{n}"),
+        Naming::Flat => format!("ohara/{id}-{n}"),
+    }
+}
+
+/// git cannot hold both `ohara/<id>` and `ohara/<id>/<n>`. When the working
+/// branch sits exactly at the last increment, detach the worktree and drop it
+/// (the increment branches carry its commits). When it is elsewhere, keep it
+/// and name the increments flat instead, returning why.
+fn choose_naming(
+    git: &Git,
+    task: &TaskRecord,
+    last: &Increment,
+) -> Result<(Naming, Option<String>)> {
     let Some(tip) = git.resolve(&task.branch) else {
-        return Ok(());
+        return Ok((Naming::Nested, None));
     };
     if tip != last.to {
-        return Err(Error::Git(format!(
-            "branch {} is at {tip}, not at the last checkpoint {}; refusing to replace it",
-            task.branch, last.to
-        )));
+        let why = format!(
+            "branch {} is at {tip}, not at the last checkpoint {}; it was kept and the increments are named {}-<n>",
+            task.branch, last.to, task.branch
+        );
+        return Ok((Naming::Flat, Some(why)));
     }
     git.detach_head()?;
-    git.branch_delete(&task.branch)
+    git.branch_delete(&task.branch)?;
+    Ok((Naming::Nested, None))
+}
+
+/// Only `github.com` over https, `ssh://` or scp-style (`git@github.com:o/r`)
+/// counts; look-alike hosts (`evil-github.com`, `github.com.evil`) do not.
+fn is_github(url: &str) -> bool {
+    let url = url.trim();
+    let authority = match url.split_once("://") {
+        Some((scheme, rest)) if scheme == "https" || scheme == "ssh" => {
+            rest.split('/').next().unwrap_or_default()
+        }
+        Some(_) => return false,
+        None => url.split(':').next().unwrap_or_default(),
+    };
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default();
+    host.eq_ignore_ascii_case("github.com")
+}
+
+/// Quote `arg` for display so a pasted command means what it runs.
+fn quote(arg: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@+,".contains(c);
+    if !arg.is_empty() && arg.chars().all(plain) {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn render((program, args): &(&str, Vec<String>)) -> String {
+    let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
+    format!("{program} {}", args.join(" "))
+}
+
+/// First line of `s`, cut to `max` characters.
+fn first_line(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or_default().trim();
+    match line.chars().count() > max {
+        true => format!("{}...", line.chars().take(max).collect::<String>()),
+        false => line.to_string(),
+    }
+}
+
+/// Harness-built PR title and body: the task's outcome and the increment's
+/// facts only, never agent commit text.
+fn pr_text(task: &TaskRecord, inc: &Increment, total: usize, note: &Path) -> (String, String) {
+    let title = format!(
+        "ohara: {} (part {}/{total})",
+        first_line(&task.outcome.0, 70),
+        inc.n
+    );
+    let rounds: Vec<String> = inc.rounds.iter().map(u32::to_string).collect();
+    let mut body = format!(
+        "{}\n\nRounds: {}\nDiff: {} lines\n",
+        task.outcome.0,
+        rounds.join(", "),
+        inc.lines
+    );
+    if inc.over_budget {
+        body.push_str("Over the diff budget: yes (a single round exceeded it)\n");
+    }
+    body.push_str(&format!("\nHand-back notes: {}\n", note.display()));
+    (title, body)
 }
 
 /// The publish commands for one increment, as `(program, args)` pairs.
-fn commands(branch: &str, base: &str) -> [(&'static str, Vec<String>); 2] {
+fn commands(branch: &str, base: &str, title: &str, body: &str) -> [(&'static str, Vec<String>); 2] {
     let owned = |a: &[&str]| a.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
     [
         ("git", owned(&["push", "-u", "origin", branch])),
         (
             "gh",
             owned(&[
-                "pr", "create", "--draft", "--base", base, "--head", branch, "--fill",
+                "pr", "create", "--draft", "--base", base, "--head", branch, "--title", title,
+                "--body", body,
             ]),
         ),
     ]
 }
 
-fn render((program, args): &(&str, Vec<String>)) -> String {
-    format!("{program} {}", args.join(" "))
-}
-
-/// Create the branches `ohara/<id>/<n>` at each increment's end, stacked in
-/// order, and publish them.
+/// Create a branch at each increment's end, stacked in order, and publish
+/// them.
+///
+/// Branches are `ohara/<id>/<n>` (the working branch `ohara/<id>` makes way
+/// for them) or, when that branch is not at the last increment and so is
+/// kept, `ohara/<id>-<n>`; each [`Delivery::note`] says why.
 ///
 /// With [`PrMode::LocalOnly`], or a task created without `--push`, or no
 /// GitHub `origin`, nothing leaves the machine: each [`Delivery`] carries the
 /// exact `git push` / `gh pr create --draft` commands to run. Otherwise each
 /// branch is pushed and a draft PR is opened against the previous branch (the
 /// first against the remote's default branch). A failed push or `gh` call is
-/// logged and leaves that delivery's commands for the user.
+/// logged and leaves that delivery's commands for the user. Re-running is
+/// idempotent.
 pub fn publish(
     git: &Git,
     task: &TaskRecord,
@@ -141,24 +228,28 @@ pub fn publish(
     let Some(last) = increments.last() else {
         return Ok(Vec::new());
     };
-    free_branch_namespace(git, task, last)?;
+    let (naming, note) = choose_naming(git, task, last)?;
     let github = pr == PrMode::Draft
         && task.push
-        && git
-            .remote_url("origin")
-            .is_some_and(|url| url.contains("github.com"));
+        && git.remote_url("origin").is_some_and(|url| is_github(&url));
+    let notes = git
+        .cwd()
+        .parent()
+        .map(|dir| dir.join("handback.txt"))
+        .unwrap_or_default();
     let mut base = git.default_branch().unwrap_or_else(|| "main".to_string());
     let mut out = Vec::new();
     let mut pushing = github;
     for inc in increments {
-        let branch = increment_branch(task, inc.n);
+        let branch = increment_branch(task, inc.n, naming);
         git.branch_force(&branch, &inc.to)?;
-        let cmds = commands(&branch, &base);
+        let (title, body) = pr_text(task, inc, increments.len(), &notes);
+        let cmds = commands(&branch, &base, &title, &body);
         let mut delivery = Delivery {
             branch: branch.clone(),
             pr_url: None,
             commands: cmds.iter().map(render).collect(),
-            note: None,
+            note: note.clone(),
         };
         if pushing {
             match open_pr(git, outward, &cmds) {
@@ -186,5 +277,10 @@ fn open_pr(git: &Git, outward: &dyn Outward, cmds: &[(&str, Vec<String>); 2]) ->
     safe.extend(push_args.iter().cloned());
     outward.run(push, &safe, git.cwd())?;
     let out = outward.run(gh, gh_args, git.cwd())?;
-    Ok(out.lines().last().unwrap_or_default().trim().to_string())
+    let url = out.lines().last().unwrap_or_default().trim();
+    let looks_like_url = url.starts_with("https://") && !url.contains(char::is_whitespace);
+    if !looks_like_url {
+        return Err(Error::Runtime(format!("gh printed no PR URL: {url:?}")));
+    }
+    Ok(url.to_string())
 }

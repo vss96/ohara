@@ -92,11 +92,12 @@ pub async fn supervise_until(
         .as_deref()
         .map(|d| format!(" ({d})"))
         .unwrap_or_default();
+    let (working_exists, increments) = super::view::branch_state(&t);
     writeln!(
         out,
-        "task {id} {}{detail}; branch {} is at its last checkpoint (round {})",
+        "task {id} {}{detail}; {} (round {})",
         t.state.as_str(),
-        t.branch,
+        super::view::branch_summary(&t, working_exists, &increments),
         t.round
     )?;
     // What hand-back published, and the commands left for the user.
