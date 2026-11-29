@@ -580,3 +580,50 @@ async fn edit_replaces_contract_and_reprompts_on_invalid() {
     assert_eq!(c.outcome, "edited outcome");
     assert_eq!(calls, 2);
 }
+
+#[tokio::test]
+async fn approve_takes_the_tighter_cost_ceiling_from_the_contract() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    for (record, contract, want) in [
+        (None, 700, 700),
+        (Some(300), 700, 300),
+        (Some(900), 700, 700),
+    ] {
+        let t = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            now,
+        )
+        .await
+        .unwrap();
+        let stored = TaskRecord {
+            cost_ceiling: record.map(ohara_core::task::CostCents),
+            ..t.clone()
+        };
+        env.store.update_task(&stored).await.unwrap();
+        let pending = ohara_core::paths::ohara_home()
+            .unwrap()
+            .join("tasks")
+            .join(t.id.to_string())
+            .join("contract.pending.toml");
+        let original = std::fs::read_to_string(&pending).unwrap();
+        let mut editor = |p: &Path| -> anyhow::Result<()> {
+            let body = original.replace(
+                "[budget]\n",
+                &format!("[budget]\ncost_ceiling_cents = {contract}\n"),
+            );
+            std::fs::write(p, body)?;
+            Ok(())
+        };
+        let run = approve(&env.store, &t.id, now, Some(&mut editor))
+            .await
+            .unwrap();
+        let ceiling = run.cost_ceiling.map(|c| c.0);
+        assert_eq!(ceiling, Some(want), "record {record:?} contract {contract}");
+        let reread = env.store.get_task(&t.id).await.unwrap().unwrap();
+        assert_eq!(reread.cost_ceiling.map(|c| c.0), Some(want));
+    }
+}
