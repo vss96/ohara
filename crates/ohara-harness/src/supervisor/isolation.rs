@@ -150,7 +150,9 @@ fn ensure_real_parents(root: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-/// True when `dir` is non-empty and holds only keep-list cache entries.
+/// True when `dir` is non-empty and everything inside it, at any depth, is a
+/// keep-list cache directory or a directory holding only such caches. Cache
+/// directories are not walked; symlinks and files are never caches.
 fn only_caches_remain(dir: &Path) -> bool {
     let Ok(read) = std::fs::read_dir(dir) else {
         return false;
@@ -158,7 +160,14 @@ fn only_caches_remain(dir: &Path) -> bool {
     let mut any = false;
     for item in read {
         let Ok(item) = item else { return false };
-        if !KEEP.iter().any(|k| item.file_name() == *k) {
+        let Ok(kind) = item.file_type() else {
+            return false;
+        };
+        if !kind.is_dir() {
+            return false;
+        }
+        let is_cache = KEEP.iter().any(|k| item.file_name() == *k);
+        if !is_cache && !only_caches_remain(&item.path()) {
             return false;
         }
         any = true;
