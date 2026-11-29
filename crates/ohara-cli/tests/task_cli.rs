@@ -1504,3 +1504,30 @@ fn stop_message_says_whether_a_supervisor_will_hand_back() {
     };
     assert!(stop_message(&draft, now).contains("never approved"));
 }
+
+// ------------------------------------------------------ lifecycle (I5)
+
+#[tokio::test]
+async fn resume_refuses_while_an_agent_group_still_runs() {
+    use std::os::unix::process::CommandExt;
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = approved(&env, now).await;
+    // A supervisor killed with SIGKILL left its agent running.
+    let mut orphan = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let logs = worktree_of(&t).with_file_name("transcripts");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("round-1-seq-0.log.pgid"), orphan.id().to_string()).unwrap();
+    let err = prepare_resume(&env.store, &t.id, now + Duration::seconds(120)).await;
+    let _ = orphan.kill();
+    let _ = orphan.wait();
+    let err = err.unwrap_err();
+    assert!(err.to_string().contains("still running"), "{err}");
+    let resumed = prepare_resume(&env.store, &t.id, now + Duration::seconds(120)).await;
+    assert!(resumed.is_ok(), "{resumed:?}");
+}

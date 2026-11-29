@@ -57,6 +57,14 @@ impl Drop for GroupKill {
     }
 }
 
+/// Process groups of agents (or scripts) started under `dir` that are still
+/// alive, found through the `<log>.pgid` files [`run_streaming`] keeps while
+/// a group may live. Files of groups that are gone are removed.
+pub fn live_agent_groups(dir: &Path) -> Vec<u32> {
+    let _ = dir;
+    Vec::new()
+}
+
 /// How a streamed child process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExit {
@@ -309,6 +317,46 @@ mod tests {
 
     fn far() -> Deadline {
         Deadline(Utc::now() + chrono::Duration::seconds(60))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_group_is_listed_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("transcripts/round-1.log");
+        let (cwd, log2) = (dir.path().to_path_buf(), log.clone());
+        let run =
+            tokio::spawn(
+                async move { run_streaming(&sh("sleep 30"), None, &cwd, far(), &log2).await },
+            );
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = live_agent_groups(dir.path());
+            if !found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(found.len(), 1, "the sleeping group is live");
+        run.abort();
+        let _ = run.await;
+        let mut gone = false;
+        for _ in 0..100 {
+            if live_agent_groups(dir.path()).is_empty() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(gone, "a dropped run kills its group and forgets it");
+    }
+
+    #[test]
+    fn stale_group_files_are_ignored_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("x.log.pgid");
+        std::fs::write(&stale, "999999\n").unwrap();
+        assert!(live_agent_groups(dir.path()).is_empty());
+        assert!(!stale.exists());
     }
 
     #[tokio::test]
