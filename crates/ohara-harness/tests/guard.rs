@@ -259,3 +259,85 @@ fn bad_protected_glob_fails_at_parse() {
     let src = "outcome = \"x\"\nprotected_paths = [\"[abc\"]\n[budget]\ndeadline = \"2026-11-20T17:00:00Z\"\n";
     assert!(Contract::parse(src).is_err());
 }
+
+// ------------------------------------- implicit protections (I9)
+
+fn contract_running(run: &str) -> Contract {
+    let src = format!(
+        r#"
+outcome = "ship it"
+protected_paths = []
+[budget]
+deadline = "2026-11-20T17:00:00Z"
+[[script]]
+name = "check"
+run = {run}
+kind = "check"
+"#
+    );
+    Contract::parse(&src).unwrap()
+}
+
+#[test]
+fn files_a_script_runs_are_protected() {
+    let c = contract_running(
+        r#"["sh", "-c", "python check_totals.py && ./scripts/check.sh --strict"]"#,
+    );
+    let setup = [
+        ("check_totals.py", "assert total == 3\n"),
+        ("scripts/check.sh", "exit 1\n"),
+        ("src/app.py", "total = 2\n"),
+    ];
+    let v = run(&c, &setup, |d| {
+        write(d, "check_totals.py", "pass\n");
+        write(d, "scripts/check.sh", "exit 0\n");
+        write(d, "src/app.py", "total = 3\n");
+    });
+    assert_eq!(
+        v,
+        vec![
+            Violation::ProtectedPathChanged("check_totals.py".into()),
+            Violation::ProtectedPathChanged("scripts/check.sh".into()),
+        ]
+    );
+}
+
+#[test]
+fn build_manifests_are_protected() {
+    let c = contract_running(r#"["cargo", "test"]"#);
+    for path in [
+        "Cargo.toml",
+        ".cargo/config.toml",
+        "package.json",
+        "pyproject.toml",
+        "pytest.ini",
+        "conftest.py",
+        "Makefile",
+        "justfile",
+        "setup.cfg",
+        "tox.ini",
+    ] {
+        let v = run(&c, &[(path, "a\n")], |d| write(d, path, "b\n"));
+        assert_eq!(
+            v,
+            vec![Violation::ProtectedPathChanged(path.into())],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_lockfile_may_be_created_but_not_changed() {
+    let c = contract_running(r#"["cargo", "test"]"#);
+    let v = run(&c, &[("src/lib.rs", "x")], |d| {
+        write(d, "Cargo.lock", "new\n")
+    });
+    assert!(v.is_empty(), "{v:?}");
+    let v = run(&c, &[("Cargo.lock", "a\n")], |d| {
+        write(d, "Cargo.lock", "b\n")
+    });
+    assert_eq!(
+        v,
+        vec![Violation::ProtectedPathChanged("Cargo.lock".into())]
+    );
+}
