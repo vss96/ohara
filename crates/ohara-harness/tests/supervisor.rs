@@ -13,7 +13,7 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ohara_core::task::decision::{
-    Assumption, CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence,
+    Assumption, CostIfWrong, DecisionId, DecisionRecord, DecisionState, Evidence, Verdict,
 };
 use ohara_core::task::{
     CostCents, Deadline, Outcome, Role, RuntimeName, StateChange, StepRecord, StepState, TaskId,
@@ -247,6 +247,14 @@ impl TaskStore for MemStore {
         self.edit_task(id, |t| t.heartbeat_at = None);
         Ok(())
     }
+    async fn set_verdict(
+        &self,
+        _: &DecisionId,
+        _: Verdict,
+        _: Option<String>,
+    ) -> ohara_core::Result<()> {
+        Ok(())
+    }
 }
 
 // -------------------------------------------------------------- runtime
@@ -455,6 +463,7 @@ async fn setup(script: Script, deadline: DateTime<Utc>, ceiling: Option<u64>) ->
         created_at: Utc::now(),
         finished_at: None,
         detail: None,
+        push: false,
     };
     let store = Arc::new(MemStore::default());
     store.create_task(&task).await.unwrap();
@@ -517,6 +526,29 @@ async fn fixes_failing_test_and_succeeds() {
     assert_eq!(d.state, DecisionState::Settled);
     assert_eq!(d.checkpoint_sha.as_deref(), Some(head.as_str()));
     assert!(fx.git().status_porcelain().unwrap().trim().is_empty());
+
+    // Hand-back cut the run into a branch at the checkpoint (no `--push`, so
+    // nothing left the machine) and recorded the commands to publish it.
+    let low = id.to_string().to_lowercase();
+    assert_eq!(fx.git().resolve(&format!("ohara/{low}/1")), Some(head));
+    assert_eq!(fx.git().resolve(&format!("ohara/{low}")), None);
+    let note = std::fs::read_to_string(fx.worktree.parent().unwrap().join("handback.txt")).unwrap();
+    assert!(
+        note.contains(&format!("git push -u origin ohara/{low}/1")),
+        "{note}"
+    );
+    // The reports: summary (with the settled decision), the review page, and
+    // the saved check they were built from.
+    let dir = fx.worktree.parent().unwrap();
+    let summary = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+    assert!(summary.contains("## Script results"), "{summary}");
+    assert!(summary.contains(&format!("ohara/{low}/1")), "{summary}");
+    let page = std::fs::read_to_string(dir.join("review.html")).unwrap();
+    assert!(page.contains("prefers-color-scheme"), "{page}");
+    let check = std::fs::read_to_string(dir.join("last-check.json")).unwrap();
+    assert!(check.contains("\"satisfied\": true"), "{check}");
+    assert!(check.contains("\"checkpoint_sha\""), "{check}");
+    assert!(summary.contains("Script results (round 1)"), "{summary}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

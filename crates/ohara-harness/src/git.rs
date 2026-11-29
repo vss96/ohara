@@ -23,7 +23,7 @@ const IDENTITY: [&str; 4] = [
 /// Applied to every harness git call: repository hooks and fsmonitor are
 /// agent-writable (an unsandboxed builder can plant them), so they must
 /// never run inside the harness's own staging, reset or status calls.
-const SAFE_CONFIG: [&str; 4] = [
+pub(crate) const SAFE_CONFIG: [&str; 4] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -31,7 +31,7 @@ const SAFE_CONFIG: [&str; 4] = [
 ];
 
 /// Environment variables that would redirect git away from `cwd`.
-const REDIRECT_ENV: [&str; 6] = [
+pub(crate) const REDIRECT_ENV: [&str; 6] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -210,6 +210,56 @@ impl Git {
             .filter(|n| !n.is_empty())
             .map(str::to_string)
             .collect())
+    }
+
+    /// Added plus deleted lines between two commits (`git diff --numstat`;
+    /// binary files count as 0).
+    pub fn diff_numstat(&self, from: &str, to: &str) -> Result<u32> {
+        let out = self.run(&["diff", "--numstat", "--no-renames", from, to])?;
+        let mut total = 0u32;
+        for line in out.lines() {
+            let mut cols = line.split('\t');
+            for col in [cols.next(), cols.next()] {
+                total = total.saturating_add(col.and_then(|c| c.parse().ok()).unwrap_or(0));
+            }
+        }
+        Ok(total)
+    }
+
+    /// The object id `rev` names, or `None` when it does not resolve.
+    pub fn resolve(&self, rev: &str) -> Option<String> {
+        let spec = format!("{rev}^{{commit}}");
+        let out = self
+            .run(&["rev-parse", "--verify", "--quiet", &spec])
+            .ok()?;
+        Some(out.trim().to_string())
+    }
+
+    /// `git branch -f <branch> <sha>`: create or move a branch that is not
+    /// checked out anywhere.
+    pub fn branch_force(&self, branch: &str, sha: &str) -> Result<()> {
+        self.ensure_own_toplevel()?;
+        self.run(&["branch", "-f", branch, sha]).map(|_| ())
+    }
+
+    /// Detach `HEAD` at its current commit, freeing the branch it was on.
+    pub fn detach_head(&self) -> Result<()> {
+        self.ensure_own_toplevel()?;
+        self.run(&["checkout", "--detach", "--quiet"]).map(|_| ())
+    }
+
+    /// URL of remote `name`, if configured.
+    pub fn remote_url(&self, name: &str) -> Option<String> {
+        let out = self.run(&["remote", "get-url", name]).ok()?;
+        Some(out.trim().to_string())
+    }
+
+    /// The remote's default branch (`origin/HEAD`), if known.
+    pub fn default_branch(&self) -> Option<String> {
+        let out = self
+            .run(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .ok()?;
+        out.trim().strip_prefix("origin/").map(str::to_string)
     }
 
     /// Stage everything (`git add -A`) and return the index's tree id,
@@ -428,5 +478,16 @@ mod tests {
             names,
             vec!["b.txt".to_string(), "caf\u{e9} \"x\".txt".to_string()]
         );
+    }
+
+    #[test]
+    fn numstat_counts_text_lines_and_treats_binary_as_zero() {
+        let (dir, git) = repo();
+        std::fs::write(dir.path().join("a.txt"), "1").unwrap();
+        let first = git.commit_all("first").unwrap();
+        std::fs::write(dir.path().join("t.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.path().join("b.bin"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+        let second = git.commit_all("second").unwrap();
+        assert_eq!(git.diff_numstat(&first, &second).unwrap(), 3);
     }
 }

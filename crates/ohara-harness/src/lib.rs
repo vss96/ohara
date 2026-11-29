@@ -16,6 +16,8 @@ pub mod error;
 pub mod git;
 /// Guard: protected paths and test weakening.
 pub mod guard;
+/// Hand-back: increments and stacked branches.
+pub mod handback;
 /// The supervisor loop driving an approved task to its outcome.
 pub mod supervisor;
 /// Workflows: personal task templates with starters.

@@ -31,6 +31,7 @@ fn running_task(round: u32, state: TaskState) -> TaskRecord {
         created_at: at,
         finished_at: None,
         detail: None,
+        push: false,
     }
 }
 

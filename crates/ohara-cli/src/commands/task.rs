@@ -2,8 +2,8 @@
 //!
 //! `ohara task "<outcome>" --for 2h` drafts a contract in the task's own
 //! worktree and asks for approval; once approved, the supervisor runs the
-//! task in the foreground. `stop`, `resume`, `list` and `show` manage tasks
-//! afterwards. `review` lands in a later task.
+//! task in the foreground. `stop`, `resume`, `list`, `show` and `review` manage
+//! tasks afterwards.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ pub mod approve;
 pub mod clock;
 /// `ohara task "<outcome>"`.
 pub mod create;
+/// `ohara task review`.
+pub mod review;
 /// Foreground supervision, `stop` and `resume`.
 pub mod supervise;
 /// `ohara task list` / `show`.
@@ -54,6 +56,10 @@ pub struct Args {
     /// Draft the contract and exit; approve later with `ohara task approve`.
     #[arg(long)]
     pub detach: bool,
+    /// Let hand-back push increment branches and open draft PRs (needs `git`
+    /// and `gh` credentials). Without it, only local branches are created.
+    #[arg(long)]
+    pub push: bool,
     /// Manage existing tasks.
     #[command(subcommand)]
     pub command: Option<TaskCmd>,
@@ -85,6 +91,15 @@ pub enum TaskCmd {
         /// Print JSON instead of a table.
         #[arg(long)]
         json: bool,
+    },
+    /// Rule on a finished task's settled decisions (upheld / overturned).
+    Review {
+        /// Task id.
+        id: String,
+        /// Apply verdicts from a JSON file instead of prompting: a list of
+        /// `{"decision_id": ..., "verdict": "upheld"|"overturned", "note": ...}`.
+        #[arg(long, value_name = "FILE")]
+        json: Option<PathBuf>,
     },
     /// Show one task.
     Show {
@@ -157,6 +172,15 @@ fn stdin_ask(question: &str) -> Result<String> {
     Ok(line.trim().to_lowercase())
 }
 
+/// Like [`stdin_ask`] but keeps the answer as typed (verdict notes).
+fn stdin_line(question: &str) -> Result<String> {
+    print!("{question} ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
 /// The create flow: draft, show the contract, then (unless `--detach`) ask
 /// for approval through `ask`. Returns the task as it stands afterwards.
 pub async fn create_flow(
@@ -176,6 +200,7 @@ pub async fn create_flow(
         budget,
         workflow: args.workflow,
         repo: args.repo,
+        push: args.push,
     };
     let task = create::create(store, runner, opts, now).await?;
     writeln!(out, "task {} drafted", task.id)?;
@@ -282,13 +307,36 @@ pub async fn run(args: Args) -> Result<()> {
             print!("{}", view::render_list(&tasks, now));
             Ok(())
         }
+        Some(TaskCmd::Review { id, json }) => {
+            let id: TaskId = id.parse()?;
+            let n = match json {
+                Some(file) => {
+                    let text = std::fs::read_to_string(&file)
+                        .with_context(|| format!("reading {}", file.display()))?;
+                    review::apply_json(&*store, &id, &text).await?
+                }
+                None => {
+                    let mut out = std::io::stdout();
+                    review::review_interactive(&*store, &id, &mut out, &mut stdin_line).await?
+                }
+            };
+            println!("{n} verdict(s) recorded");
+            if n > 0 {
+                review::regenerate_reports(&*store, &id).await?;
+                println!("summary.md and review.html updated");
+            }
+            Ok(())
+        }
         Some(TaskCmd::Show { id, json }) => {
             let t = get(&store, &id).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&t)?);
                 return Ok(());
             }
-            print!("{}", view::render_task(&t, now));
+            print!("{}", {
+                let (exists, increments) = view::branch_state(&t);
+                view::render_task(&t, now, exists, &increments)
+            });
             Ok(())
         }
     }

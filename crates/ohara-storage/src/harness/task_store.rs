@@ -10,7 +10,7 @@ use crate::storage_impl::with_conn;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool_sqlite::Pool;
-use ohara_core::task::decision::DecisionRecord;
+use ohara_core::task::decision::{DecisionId, DecisionRecord, Verdict};
 use ohara_core::task::{
     CostCents, StateChange, StepRecord, TaskId, TaskRecord, TaskState, TaskStore,
 };
@@ -67,7 +67,7 @@ fn expect_one(changed: usize, what: &str) -> anyhow::Result<()> {
 
 const UPSERT_TASK_SET: &str = "outcome=?2, workflow=?3, repo_root=?4, base_sha=?5, branch=?6, \
      state=?7, deadline_ms=?8, cost_ceiling=?9, cost_spent=?10, contract_hash=?11, \
-     heartbeat_ms=?12, round=?13, created_ms=?14, finished_ms=?15, detail=?16";
+     heartbeat_ms=?12, round=?13, created_ms=?14, finished_ms=?15, detail=?16, push=?17";
 
 fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -93,6 +93,7 @@ fn write_task(tx: &Transaction<'_>, sql: &str, t: &TaskRecord) -> anyhow::Result
             to_ms(t.created_at),
             t.finished_at.map(to_ms),
             t.detail,
+            t.push,
         ],
     )?)
 }
@@ -104,7 +105,7 @@ impl TaskStore for SqliteTaskStore {
         self.write(move |tx| {
             let sql = format!(
                 "INSERT INTO task ({TASK_COLS}) VALUES \
-                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)"
+                 (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"
             );
             write_task(tx, &sql, &t)?;
             Ok(())
@@ -288,7 +289,7 @@ impl TaskStore for SqliteTaskStore {
         let t = t.clone();
         let expected = enum_str(&expected).map_err(|e| OhraError::Storage(e.to_string()))?;
         self.write(move |tx| {
-            let sql = format!("UPDATE task SET {UPSERT_TASK_SET} WHERE id=?1 AND state=?17");
+            let sql = format!("UPDATE task SET {UPSERT_TASK_SET} WHERE id=?1 AND state=?18");
             let changed = tx.execute(
                 &sql,
                 params![
@@ -308,6 +309,7 @@ impl TaskStore for SqliteTaskStore {
                     to_ms(t.created_at),
                     t.finished_at.map(to_ms),
                     t.detail,
+                    t.push,
                     expected,
                 ],
             )?;
@@ -345,6 +347,24 @@ impl TaskStore for SqliteTaskStore {
         self.write(move |tx| {
             let n = tx.execute("UPDATE task SET heartbeat_ms=NULL WHERE id=?1", params![id])?;
             expect_one(n, "task")
+        })
+        .await
+    }
+
+    async fn set_verdict(
+        &self,
+        id: &DecisionId,
+        verdict: Verdict,
+        note: Option<String>,
+    ) -> Result<()> {
+        let id = id.0.to_string();
+        let verdict = enum_str(&verdict).map_err(|e| OhraError::Storage(e.to_string()))?;
+        self.write(move |tx| {
+            let n = tx.execute(
+                "UPDATE decision SET human_verdict=?2, verdict_note=?3 WHERE id=?1",
+                params![id, verdict, note],
+            )?;
+            expect_one(n, "decision")
         })
         .await
     }

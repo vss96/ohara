@@ -3,13 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use ohara_core::task::{ContractHash, Deadline};
+use serde::{Deserialize, Serialize};
 
 use super::{test_output, Contract, Script, ScriptKind};
 use crate::agent::process::run_streaming;
 use crate::error::{Error, Result};
 
 /// Outcome of one script.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptResult {
     /// Script name.
     pub name: String,
@@ -43,12 +44,65 @@ impl From<&ScriptResult> for ohara_core::task::decision::ScriptResult {
 }
 
 /// Result of running every script.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CheckReport {
     /// Per-script results, in contract order.
     pub scripts: Vec<ScriptResult>,
     /// True when all scripts passed.
     pub satisfied: bool,
+}
+
+/// A check report bound to the round and checkpoint it was run on, as saved
+/// under the task directory.
+///
+/// The file is trusted only under phase 1's no-sandbox model (an agent
+/// running as you could rewrite it); the binding only catches stale reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCheck {
+    /// Build round the check ran after.
+    pub round: u32,
+    /// Checkpoint commit the scripts ran against.
+    pub checkpoint_sha: String,
+    /// The report.
+    pub report: CheckReport,
+}
+
+impl SavedCheck {
+    /// Save to `path`; best effort (it only feeds reports).
+    pub fn save(&self, path: &Path) {
+        let saved = serde_json::to_string_pretty(self)
+            .map_err(std::io::Error::other)
+            .and_then(|json| std::fs::write(path, json));
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "could not save the check report");
+        }
+    }
+
+    /// Load `path`, but only when it was run on `checkpoint`. A missing file
+    /// is normal (`None`); an unreadable, malformed or stale one is `None`
+    /// with a warning.
+    pub fn load(path: &Path, checkpoint: &str) -> Option<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "could not read the saved check report");
+                return None;
+            }
+        };
+        let saved: Self = match serde_json::from_str(&text) {
+            Ok(saved) => saved,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ignoring a malformed saved check report");
+                return None;
+            }
+        };
+        if saved.checkpoint_sha != checkpoint {
+            tracing::warn!(path = %path.display(), "ignoring a saved check report for another checkpoint");
+            return None;
+        }
+        Some(saved)
+    }
 }
 
 /// Run the contract's scripts in `cwd` after verifying the contract hash.
@@ -320,5 +374,41 @@ mod tests {
         assert_eq!(core.tests_run, Some(4));
         assert_eq!(core.missing_required, vec!["a::b".to_string()]);
         assert_eq!(core.log, PathBuf::from("logs/0-tests.log"));
+    }
+}
+
+#[cfg(test)]
+mod saved_tests {
+    use super::*;
+
+    fn saved(sha: &str) -> SavedCheck {
+        SavedCheck {
+            round: 3,
+            checkpoint_sha: sha.into(),
+            report: CheckReport::default(),
+        }
+    }
+
+    #[test]
+    fn saved_check_loads_only_for_its_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        saved("abc").save(&path);
+        assert_eq!(SavedCheck::load(&path, "abc"), Some(saved("abc")));
+        assert_eq!(SavedCheck::load(&path, "def"), None, "stale report");
+    }
+
+    #[test]
+    fn saved_check_rejects_missing_forged_and_unreadable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        assert_eq!(SavedCheck::load(&path, "abc"), None, "missing");
+        std::fs::write(&path, r#"{"satisfied":true,"scripts":[]}"#).unwrap();
+        assert_eq!(SavedCheck::load(&path, "abc"), None, "old unbound shape");
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(SavedCheck::load(&path, "abc"), None, "garbage");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(SavedCheck::load(&path, "abc"), None, "unreadable");
     }
 }

@@ -10,7 +10,7 @@ pub mod decision;
 use crate::{OhraError, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use decision::DecisionRecord;
+use decision::{DecisionId, DecisionRecord, Verdict};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -188,6 +188,10 @@ pub struct TaskRecord {
     pub finished_at: Option<DateTime<Utc>>,
     /// Free-form detail about the final state.
     pub detail: Option<String>,
+    /// The user passed `--push` at creation: hand-back may push increment
+    /// branches and open draft PRs. Without it nothing leaves the machine.
+    #[serde(default)]
+    pub push: bool,
 }
 
 /// Which part an agent plays in a step.
@@ -301,6 +305,15 @@ pub trait TaskStore: Send + Sync {
     async fn set_round(&self, id: &TaskId, round: u32) -> Result<()>;
     /// Clear the heartbeat: no supervisor is running the task any more.
     async fn clear_heartbeat(&self, id: &TaskId) -> Result<()>;
+    /// Record the human's ruling on a decision (column-scoped: touches only
+    /// `human_verdict` and `verdict_note`). Errors when the decision does
+    /// not exist.
+    async fn set_verdict(
+        &self,
+        id: &DecisionId,
+        verdict: Verdict,
+        note: Option<String>,
+    ) -> Result<()>;
 }
 
 /// The columns [`TaskStore::set_state_if`] writes.

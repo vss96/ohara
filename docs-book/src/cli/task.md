@@ -143,3 +143,89 @@ can be resumed at once.
 `list` and `show` read the task log. A `running` task whose heartbeat is
 older than 60 seconds is shown as `interrupted`: its supervisor is gone,
 and `ohara task resume <ID>` picks it up.
+
+## Hand-back
+
+When a task ends (succeeded, timed out, aborted or stopped), the supervisor
+hands back. Everything it writes lands under `$OHARA_HOME/tasks/<ID>/`:
+
+- **Branches.** The committed checkpoints are cut into stacked increments,
+  each within the diff budget, as branches `ohara/<id>/1`, `ohara/<id>/2`, …
+  git cannot hold both `ohara/<id>` and `ohara/<id>/<n>`, so when the working
+  branch `ohara/<id>` sits exactly at the last checkpoint, the task worktree
+  is detached and the working branch is deleted; its commits live on in the
+  increment branches (`ohara task show` lists them). If `ohara/<id>` is
+  somewhere else, it is kept and the increments are named `ohara/<id>-<n>`
+  instead; `handback.txt` says why. Your work is never withheld. Re-running
+  hand-back is idempotent.
+- `branches.txt`: the increment branch names, one per line.
+- `handback.txt`: what hand-back did and the exact `git push` /
+  `gh pr create --draft` commands to publish each branch yourself.
+- `summary.md`: the hand-back summary, built from the task's records
+  (outcome and state, time and cost, script results, rubric criteria marked
+  "not scored in phase 1", the decision trail most consequential first,
+  rejected decisions with reasons, failovers, and what was not done on a
+  timeout).
+- `review.html`: a self-contained page (inline CSS and JS, no network
+  access, light and dark themes) showing the same records. Open it in a
+  browser; it is read-only.
+- `last-check.json`: the newest contract check, saved at every check with
+  the round and checkpoint commit it ran on. The summary and page use it
+  only when it covers the final checkpoint; otherwise they say "no check
+  result for the final checkpoint". Like `round-baseline.json`, the file is
+  trusted only under phase 1's no-sandbox model: an agent running as you
+  could rewrite it.
+- `deliveries.json`: what was published (branches, PR URLs), so `ohara task
+  review` can regenerate the reports.
+
+Nothing leaves your machine unless the task was created with `--push`. Then
+hand-back pushes each increment branch to `origin` and opens a draft PR
+(stacked: the first against the repository's default branch, each later one
+against the previous increment), provided `origin` is on github.com and
+`git` and `gh` credentials work. If a push or `gh` call fails, the
+remaining commands are left in `handback.txt`.
+
+PR text is built by the harness, not by agents: the title is
+`ohara: <outcome first line> (part n/N)` and the body is the increment's
+rounds and diff size followed by `summary.md`, cut to about 50 KB with a
+pointer to the full `summary.md`. No agent commit message is used (no
+`--fill`). Decision questions and choices in the summary are agent-proposed
+(validated and size-capped by the supervisor); they are flattened to one
+line, markdown-escaped and truncated, `@` mentions are defused, URLs
+(`://`) and `GH-<n>` references are broken with an invisible character, and
+a closing keyword (`fixes`, `closes`, `resolves` and their forms) directly
+before a reference is broken too, so merging the PR cannot close or link an
+issue an agent named. The time line in the summary is measured from the
+first build step (approval time is not recorded).
+
+## Review
+
+```text
+ohara task review <ID>
+ohara task review <ID> --json verdicts.json
+```
+
+`review` records your verdict on each settled decision. Interactively it
+walks the decisions most consequential first (`cost_if_wrong` high to low,
+then by how many later decisions build on it) and asks `[u]pheld /
+[o]verturned / [s]kip`, then an optional note. An empty or unrecognised
+answer skips.
+
+With `--json` the verdicts are applied without prompting. The file is a list:
+
+```json
+[
+  {"decision_id": "01J...", "verdict": "upheld"},
+  {"decision_id": "01J...", "verdict": "overturned", "note": "wrong store"}
+]
+```
+
+`verdict` is `upheld` or `overturned`; `note` is optional. The whole file is
+validated first and nothing is written if an id is not a settled decision of
+the task, an id repeats, a verdict is unknown or there is an unknown field.
+`review` only works on a task that has finished (succeeded, timed out,
+aborted or stopped). Verdicts are written to the task log, and `summary.md`
+and `review.html` are regenerated afterwards so they show them (rubrics are
+read from the frozen contract; the check and deliveries are the ones
+hand-back saved). Agent text shown at the prompt has control characters
+stripped.

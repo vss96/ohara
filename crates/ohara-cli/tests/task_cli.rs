@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand};
 use ohara_cli::commands::task::approve::{approval_report, approve};
 use ohara_cli::commands::task::clock::{parse_duration, parse_until, Budget};
 use ohara_cli::commands::task::create::{create, CreateOpts};
+use ohara_cli::commands::task::review::{apply_json, regenerate_reports, review_interactive};
 use ohara_cli::commands::task::supervise::{prepare_resume, stop, supervise, supervise_until};
 use ohara_cli::commands::task::view::{render_list, render_task};
 use ohara_cli::commands::task::{create_flow, resolve_budget, Args as TaskArgs, TaskCmd};
@@ -102,6 +103,7 @@ fn opts(env: &Env, budget: Budget) -> CreateOpts {
         budget,
         workflow: "feature".into(),
         repo: env.repo.path().to_path_buf(),
+        push: false,
     }
 }
 
@@ -140,6 +142,19 @@ async fn detach_leaves_task_awaiting_approval() {
         Git::new(env.repo.path()).head().unwrap(),
         "worktree starts at the repo's HEAD"
     );
+}
+
+#[tokio::test]
+async fn push_flag_is_persisted_on_the_task() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let mut o = opts(&env, Budget::For(Duration::hours(1)));
+    o.push = true;
+    let t = create(&env.store, &env.runner, o, Utc::now())
+        .await
+        .unwrap();
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert!(stored.push);
 }
 
 fn parse_task(argv: &[&str]) -> Result<TaskArgs, clap::Error> {
@@ -216,6 +231,13 @@ fn clap_surface() {
     let resume = parse_task(&["resume", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).unwrap();
     assert!(matches!(resume.command, Some(TaskCmd::Resume { .. })));
     assert!(parse_task(&["stop"]).is_err(), "stop needs an id");
+    let review = parse_task(&["review", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--json", "v.json"]).unwrap();
+    assert!(matches!(
+        review.command,
+        Some(TaskCmd::Review { json: Some(_), .. })
+    ));
+    assert!(!create.push, "pushing is opt-in");
+    assert!(parse_task(&["x", "--for", "1h", "--push"]).unwrap().push);
     let none = parse_task(&["x"]).unwrap();
     let err = resolve_budget(&none, Utc::now()).unwrap_err();
     assert!(err.to_string().contains("--for"), "{err}");
@@ -349,6 +371,14 @@ impl TaskStore for Flaky<'_> {
     }
     async fn clear_heartbeat(&self, id: &TaskId) -> ohara_core::Result<()> {
         self.inner.clear_heartbeat(id).await
+    }
+    async fn set_verdict(
+        &self,
+        id: &ohara_core::task::decision::DecisionId,
+        verdict: ohara_core::task::decision::Verdict,
+        note: Option<String>,
+    ) -> ohara_core::Result<()> {
+        self.inner.set_verdict(id, verdict, note).await
     }
 }
 
@@ -613,7 +643,7 @@ async fn list_shows_interrupted_for_stale_heartbeat() {
     let tasks = env.store.list_tasks().await.unwrap();
     let listing = render_list(&tasks, now);
     assert!(listing.contains("interrupted"), "{listing}");
-    assert!(render_task(&tasks[0], now).contains("interrupted"));
+    assert!(render_task(&tasks[0], now, true, &[]).contains("interrupted"));
     let fresh = render_list(&tasks, now - Duration::seconds(100));
     assert!(fresh.contains("running") && !fresh.contains("interrupted"));
 }
@@ -1053,4 +1083,317 @@ async fn stop_during_drafting_is_kept() {
     let tasks = env.store.list_tasks().await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].state, TaskState::Stopped);
+}
+
+#[test]
+fn show_lists_increment_branches_when_the_working_branch_is_gone() {
+    let t = task_for_view();
+    let incs = vec![format!("{}/1", t.branch), format!("{}/2", t.branch)];
+    let gone = render_task(&t, Utc::now(), false, &incs);
+    assert!(
+        !gone.contains(&format!("branch:    {}\n", t.branch)),
+        "{gone}"
+    );
+    assert!(
+        gone.contains(&format!("increments: {}, {}", incs[0], incs[1])),
+        "{gone}"
+    );
+    let kept = render_task(&t, Utc::now(), true, &[]);
+    assert!(
+        kept.contains(&format!("branch:    {}\n", t.branch)),
+        "{kept}"
+    );
+    let msg = ohara_cli::commands::task::view::branch_summary(&t, false, &incs);
+    assert!(
+        msg.contains(&incs[1]) && !msg.contains("is at its last checkpoint"),
+        "{msg}"
+    );
+}
+
+fn task_for_view() -> TaskRecord {
+    TaskRecord {
+        id: TaskId::new(),
+        outcome: ohara_core::task::Outcome("o".into()),
+        workflow: "feature".into(),
+        repo_root: "/r".into(),
+        base_sha: "b".into(),
+        branch: "ohara/abc".into(),
+        state: TaskState::Succeeded,
+        deadline: ohara_core::task::Deadline(Utc::now()),
+        cost_ceiling: None,
+        cost_spent: ohara_core::task::CostCents(0),
+        contract_hash: None,
+        heartbeat_at: None,
+        round: 1,
+        created_at: Utc::now(),
+        finished_at: None,
+        detail: None,
+        push: false,
+    }
+}
+
+mod review {
+    use super::*;
+    use ohara_core::task::decision::{CostIfWrong, DecisionId, DecisionState, Evidence, Verdict};
+
+    fn decision(
+        task: &TaskRecord,
+        q: &str,
+        cost: CostIfWrong,
+        state: DecisionState,
+    ) -> DecisionRecord {
+        DecisionRecord {
+            id: DecisionId::new(),
+            task_id: task.id,
+            round: 1,
+            parent_ids: Vec::new(),
+            question: q.into(),
+            options: vec!["a".into(), "b".into()],
+            chosen: "a".into(),
+            runner_up: None,
+            assumptions: Vec::new(),
+            cost_if_wrong: cost,
+            checkpoint_sha: None,
+            evidence: Evidence {
+                script_results: Vec::new(),
+                runtime: None,
+            },
+            state,
+            rejected_reason: None,
+            human_verdict: None,
+            verdict_note: None,
+        }
+    }
+
+    async fn task_with(env: &Env, ds: &[&DecisionRecord]) -> TaskRecord {
+        let t = create(
+            &env.store,
+            &env.runner,
+            opts(env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let mut done = t.clone();
+        done.state = TaskState::Succeeded;
+        done.finished_at = Some(Utc::now());
+        env.store.update_task(&done).await.unwrap();
+        for d in ds {
+            let mut d = (*d).clone();
+            d.task_id = t.id;
+            env.store.put_decision(&d).await.unwrap();
+        }
+        t
+    }
+
+    async fn reload(env: &Env, t: &TaskRecord, d: &DecisionRecord) -> DecisionRecord {
+        env.store
+            .list_decisions(&t.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == d.id)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_json_applies_verdicts() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = TaskRecord::clone(
+            &create(
+                &env.store,
+                &env.runner,
+                opts(&env, Budget::For(Duration::hours(1))),
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        let a = decision(&t0, "a?", CostIfWrong::High, DecisionState::Settled);
+        let b = decision(&t0, "b?", CostIfWrong::Low, DecisionState::Settled);
+        let t = task_with(&env, &[&a, &b]).await;
+        let json = format!(
+            r#"[{{"decision_id":"{}","verdict":"overturned","note":"wrong store"}},{{"decision_id":"{}","verdict":"upheld"}}]"#,
+            a.id.0, b.id.0
+        );
+        let n = apply_json(&env.store, &t.id, &json).await.unwrap();
+        assert_eq!(n, 2);
+        let a2 = reload(&env, &t, &a).await;
+        assert_eq!(a2.human_verdict, Some(Verdict::Overturned));
+        assert_eq!(a2.verdict_note.as_deref(), Some("wrong store"));
+        assert_eq!(
+            reload(&env, &t, &b).await.human_verdict,
+            Some(Verdict::Upheld)
+        );
+    }
+
+    #[tokio::test]
+    async fn review_json_rejects_unknown_ids_and_verdicts_without_writing() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let a = decision(&t0, "a?", CostIfWrong::High, DecisionState::Settled);
+        let rejected = decision(&t0, "r?", CostIfWrong::Low, DecisionState::Rejected);
+        let t = task_with(&env, &[&a, &rejected]).await;
+        let good = format!(r#"{{"decision_id":"{}","verdict":"upheld"}}"#, a.id.0);
+        for bad in [
+            format!(
+                r#"{{"decision_id":"{}","verdict":"upheld"}}"#,
+                DecisionId::new().0
+            ),
+            format!(
+                r#"{{"decision_id":"{}","verdict":"upheld"}}"#,
+                rejected.id.0
+            ),
+            format!(r#"{{"decision_id":"{}","verdict":"maybe"}}"#, a.id.0),
+            format!(
+                r#"{{"decision_id":"{}","verdict":"upheld","extra":1}}"#,
+                a.id.0
+            ),
+        ] {
+            let err = apply_json(&env.store, &t.id, &format!("[{good},{bad}]")).await;
+            assert!(err.is_err(), "{bad}");
+        }
+        assert_eq!(
+            reload(&env, &t, &a).await.human_verdict,
+            None,
+            "all or nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_refuses_tasks_that_have_not_finished() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(t.state, TaskState::AwaitingApproval);
+        let err = apply_json(&env.store, &t.id, "[]").await.unwrap_err();
+        assert!(err.to_string().contains("not finished"), "{err}");
+        let mut out = Vec::new();
+        let mut ask = |_: &str| -> anyhow::Result<String> { Ok(String::new()) };
+        assert!(review_interactive(&env.store, &t.id, &mut out, &mut ask)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn review_strips_terminal_escapes_from_agent_text() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let d = decision(
+            &t0,
+            "pick\u{1b}]0;owned\u{7}\nnext",
+            CostIfWrong::High,
+            DecisionState::Settled,
+        );
+        let t = task_with(&env, &[&d]).await;
+        let mut out = Vec::new();
+        let mut ask = |_: &str| -> anyhow::Result<String> { Ok(String::new()) };
+        review_interactive(&env.store, &t.id, &mut out, &mut ask)
+            .await
+            .unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{7}'),
+            "{shown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_regenerates_the_reports_with_the_verdicts() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let a = decision(
+            &t0,
+            "which-store?",
+            CostIfWrong::High,
+            DecisionState::Settled,
+        );
+        let t = task_with(&env, &[&a]).await;
+        let json = format!(
+            r#"[{{"decision_id":"{}","verdict":"overturned","note":"nope"}}]"#,
+            a.id.0
+        );
+        apply_json(&env.store, &t.id, &json).await.unwrap();
+        regenerate_reports(&env.store, &t.id).await.unwrap();
+        let dir = ohara_core::paths::ohara_home()
+            .unwrap()
+            .join("tasks")
+            .join(t.id.to_string());
+        let md = std::fs::read_to_string(dir.join("summary.md")).unwrap();
+        assert!(
+            md.contains("which-store") && md.contains("overturned"),
+            "{md}"
+        );
+        let html = std::fs::read_to_string(dir.join("review.html")).unwrap();
+        assert!(html.contains("which-store") && html.contains("overturned"));
+    }
+
+    #[tokio::test]
+    async fn review_prompts_most_consequential_first() {
+        let _g = env_lock().lock().await;
+        let env = setup(true).await;
+        let t0 = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let low = decision(&t0, "low-q", CostIfWrong::Low, DecisionState::Settled);
+        let high = decision(&t0, "high-q", CostIfWrong::High, DecisionState::Settled);
+        let t = task_with(&env, &[&low, &high]).await;
+        let mut answers = vec!["o", "Why not", "s"].into_iter();
+        let mut asked = Vec::new();
+        let mut ask = |q: &str| -> anyhow::Result<String> {
+            asked.push(q.to_string());
+            Ok(answers.next().unwrap_or("").to_string())
+        };
+        let mut out = Vec::new();
+        let n = review_interactive(&env.store, &t.id, &mut out, &mut ask)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.find("high-q").unwrap() < shown.find("low-q").unwrap(),
+            "{shown}"
+        );
+        let h = reload(&env, &t, &high).await;
+        assert_eq!(h.human_verdict, Some(Verdict::Overturned));
+        assert_eq!(h.verdict_note.as_deref(), Some("Why not"));
+        assert_eq!(reload(&env, &t, &low).await.human_verdict, None, "skipped");
+    }
 }
