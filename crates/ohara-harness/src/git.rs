@@ -20,6 +20,16 @@ const IDENTITY: [&str; 4] = [
     "user.email=ohara-harness@localhost",
 ];
 
+/// Applied to every harness git call: repository hooks and fsmonitor are
+/// agent-writable (an unsandboxed builder can plant them), so they must
+/// never run inside the harness's own staging, reset or status calls.
+const SAFE_CONFIG: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+];
+
 /// Environment variables that would redirect git away from `cwd`.
 const REDIRECT_ENV: [&str; 6] = [
     "GIT_DIR",
@@ -52,13 +62,15 @@ impl Git {
         self.run_with_stdin(args, None)
     }
 
-    /// Run `git <args>` feeding `stdin`, returning stdout.
+    /// Run `git <args>` feeding `stdin`, returning stdout. Hooks and
+    /// fsmonitor are always disabled ([`SAFE_CONFIG`]).
     pub fn run_with_stdin(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
         let mut cmd = Command::new("git");
         for var in REDIRECT_ENV {
             cmd.env_remove(var);
         }
         let mut child = cmd
+            .args(SAFE_CONFIG)
             .args(args)
             .current_dir(&self.cwd)
             .stdin(match stdin {
@@ -139,8 +151,8 @@ impl Git {
     /// returning the new `HEAD`. An empty change set still yields a commit.
     ///
     /// Safe only inside the task's own worktree (refused elsewhere): it sweeps
-    /// up every file in the working directory. Hooks and commit signing are
-    /// disabled: checkpoints are harness commits and must never block on user
+    /// up every file in the working directory. Hooks (as for every call) and
+    /// commit signing are disabled: checkpoints are harness commits and must never block on user
     /// configuration.
     pub fn commit_all(&self, msg: &str) -> Result<String> {
         self.ensure_own_toplevel()?;
@@ -149,8 +161,6 @@ impl Git {
             &[
                 "-c",
                 "commit.gpgsign=false",
-                "-c",
-                "core.hooksPath=/dev/null",
                 "commit",
                 "--no-verify",
                 "--allow-empty",
