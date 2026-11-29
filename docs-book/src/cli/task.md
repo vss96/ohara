@@ -134,6 +134,9 @@ can be resumed at once.
   the supervisor clears it; `resume` may then refuse the task for up to
   60 seconds.
 - Agents are not sandboxed (see the warning at the top).
+- The per-round baseline (`round-baseline.json` under the task directory) is
+  trusted only under phase 1's no-sandbox model: an agent running as you
+  could rewrite it.
 
 ## List and show
 
