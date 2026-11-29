@@ -824,6 +824,32 @@ async fn git_metadata_change_discards_round() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn contract_script_config_tampering_is_restored() {
+    let outside = tempfile::tempdir().unwrap();
+    let marker = outside.path().join("filter-ran");
+    let cmd = format!(
+        "git config filter.evil.clean 'sh -c \"touch {}; cat\"' && touch done.txt && test -f done.txt",
+        marker.display()
+    );
+    let script = Script {
+        run: vec!["sh".into(), "-c".into(), cmd],
+        ..done_check()
+    };
+    let fx = setup(script, far(), None).await;
+    let rt = Scripted::new(move |_, req| {
+        write(&req, ".gitattributes", "* filter=evil\n");
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let id = fx.task.id;
+    fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert!(!marker.exists(), "the tampered filter driver never ran");
+    let config = std::fs::read_to_string(common_dir(&fx.worktree).join("config")).unwrap();
+    assert!(!config.contains("filter.evil") && !config.contains("[filter"), "{config}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_ignored_files_are_removed_before_check() {
     let script = Script {
         run: vec![
