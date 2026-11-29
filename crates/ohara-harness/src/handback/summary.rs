@@ -360,6 +360,10 @@ fn delivered(deliveries: &[Delivery], out: &mut String) {
     }
 }
 
+/// Configured runtimes whose kind reports no cost (`codex`, `agy`,
+/// `generic`): their steps' cost is unknown, not merely unreported.
+pub type Costless = std::collections::BTreeSet<ohara_core::task::RuntimeName>;
+
 /// Render the Markdown summary: outcome, script results, rubric, decision
 /// trail, rejected decisions, failovers, and (when timed out) what was not
 /// done. `rubrics` come from the frozen contract; `check` is the newest check
@@ -371,7 +375,9 @@ pub fn summary(
     check: Option<&SavedCheck>,
     rubrics: &[Rubric],
     deliveries: &[Delivery],
+    costless: &Costless,
 ) -> String {
+    let _ = costless;
     let mut out = String::new();
     header(task, steps, &mut out);
     scripts(check, &mut out);
@@ -387,6 +393,13 @@ pub fn summary(
 mod tests {
     use super::super::test_fixtures::{decision, step, task};
     use super::*;
+
+    fn costless(names: &[&str]) -> Costless {
+        names
+            .iter()
+            .map(|n| ohara_core::task::RuntimeName((*n).into()))
+            .collect()
+    }
     use crate::contract::check::{CheckReport, ScriptResult};
     use ohara_core::task::decision::{CostIfWrong, DecisionState};
     use ohara_core::task::TaskState;
@@ -432,6 +445,7 @@ mod tests {
             Some(&report()),
             &[],
             &[],
+            &Costless::default(),
         );
         let pos = |s: &str| md.find(s).unwrap_or_else(|| panic!("{s} missing in\n{md}"));
         assert!(pos("high-q") < pos("mid-parent"), "{md}");
@@ -472,7 +486,15 @@ mod tests {
             ..step(&t, 0, "claude", None)
         };
         let unpriced = step(&t, 1, "my-generic", None);
-        let md = summary(&t, &[priced, unpriced], &[], Some(&report()), &[], &[]);
+        let md = summary(
+            &t,
+            &[priced, unpriced],
+            &[],
+            Some(&report()),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(md.contains("Cost unknown"), "{md}");
         assert!(md.contains("my-generic"), "{md}");
         assert!(!md.contains("unknown for claude"), "{md}");
@@ -481,7 +503,32 @@ mod tests {
             cost: Some(ohara_core::task::CostCents(5)),
             ..step(&t2, 0, "claude", None)
         };
-        let md = summary(&t2, &[only], &[], Some(&report()), &[], &[]);
+        let md = summary(
+            &t2,
+            &[only],
+            &[],
+            Some(&report()),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
+        assert!(!md.contains("Cost unknown"), "{md}");
+        // A claude step killed before it could report its cost: claude
+        // still reports cost, so it is not "unknown".
+        let t3 = task(TaskState::Stopped);
+        let killed = StepRecord {
+            state: ohara_core::task::StepState::Aborted,
+            ..step(&t3, 0, "claude", None)
+        };
+        let md = summary(
+            &t3,
+            &[killed],
+            &[],
+            Some(&report()),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(!md.contains("Cost unknown"), "{md}");
     }
 
@@ -494,7 +541,15 @@ mod tests {
             pass_mark: 3,
             scale_max: 5,
         };
-        let md = summary(&t, &[], &[], Some(&report()), &[rubric], &[]);
+        let md = summary(
+            &t,
+            &[],
+            &[],
+            Some(&report()),
+            &[rubric],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(md.contains("readable"), "{md}");
         assert!(md.contains("not scored in phase 1"), "{md}");
     }
@@ -518,7 +573,15 @@ mod tests {
         let mut failing = report();
         failing.report.satisfied = false;
         failing.report.scripts[0].passed = false;
-        let md = summary(&t, &steps, &[d, r], Some(&failing), &[], &[]);
+        let md = summary(
+            &t,
+            &steps,
+            &[d, r],
+            Some(&failing),
+            &[],
+            &[],
+            &costless(&["my-generic"]),
+        );
         assert!(!md.contains("\n## injected"), "{md}");
         assert!(!md.contains("@everyone"), "{md}");
         assert!(md.len() < 4000, "{}", md.len());
@@ -526,7 +589,7 @@ mod tests {
         assert!(md.contains("claude") && md.contains("codex"), "{md}");
         assert!(md.contains("Not done"), "{md}");
         assert!(md.contains("Script results (round 2)"), "{md}");
-        let none = summary(&t, &[], &[], None, &[], &[]);
+        let none = summary(&t, &[], &[], None, &[], &[], &costless(&["my-generic"]));
         assert!(
             none.contains("No check result for the final checkpoint"),
             "{none}"

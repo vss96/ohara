@@ -78,6 +78,7 @@ impl Supervisor {
             check.as_ref(),
             rubrics,
             &[],
+            &Default::default(),
         );
         let (note, deliveries) = match self.cut_and_publish(run, &task, &steps, &draft).await {
             Ok(done) => done,

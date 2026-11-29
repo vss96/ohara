@@ -88,7 +88,15 @@ pub fn write_reports(
     rubrics: &[Rubric],
     deliveries: &[Delivery],
 ) -> Result<()> {
-    let md = summary(task, steps, decisions, check, rubrics, deliveries);
+    let md = summary(
+        task,
+        steps,
+        decisions,
+        check,
+        rubrics,
+        deliveries,
+        &Default::default(),
+    );
     std::fs::write(dir.join(SUMMARY), md)?;
     write_review_html(&dir.join(REVIEW_HTML), task, steps, decisions, check)
 }
