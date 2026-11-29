@@ -800,3 +800,89 @@ async fn approve_takes_the_tighter_cost_ceiling_from_the_contract() {
     let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
     assert_eq!(stored.cost_ceiling, Some(CostCents(250)));
 }
+
+/// `ohara task stop` for the only task in `state`, run from sync code
+/// (an editor or a fake agent) as a separate process would.
+fn stop_the_task_in(state: TaskState) {
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async {
+            let s = SqliteTaskStore::open_default().await.unwrap();
+            let t = s
+                .list_tasks()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.state == state)
+                .expect("a task in that state");
+            stop(&s, &t.id, Utc::now()).await.unwrap();
+        })
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_approve_edit_is_kept() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let now = Utc::now();
+    let t = create(
+        &env.store,
+        &env.runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        now,
+    )
+    .await
+    .unwrap();
+    let mut editor = |_: &Path| -> anyhow::Result<()> {
+        stop_the_task_in(TaskState::AwaitingApproval);
+        Ok(())
+    };
+    let err = approve(&env.store, &t.id, now, Some(&mut editor))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("stopped"), "{err}");
+    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
+    assert_eq!(stored.state, TaskState::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_drafting_is_kept() {
+    let _g = env_lock().lock().await;
+    let env = setup(true).await;
+    let name = RuntimeName("fake".into());
+    let spec = RuntimeSpec {
+        kind: RuntimeKind::Fake,
+        model: None,
+        command: None,
+        prompt: None,
+        done: None,
+    };
+    let cfg = HarnessConfig {
+        runtimes: BTreeMap::from([(name.clone(), spec)]),
+        roles: RoleMap(BTreeMap::from([(
+            ohara_core::task::Role::Contract,
+            vec![name.clone()],
+        )])),
+    };
+    let outcome = AgentOutcome {
+        status: AgentStatus::Completed,
+        final_message: "done".into(),
+        cost: None,
+        exit_code: Some(0),
+    };
+    let fake = Arc::new(
+        FakeRuntime::new(name, vec![outcome]).with_edit(|_| stop_the_task_in(TaskState::Drafting)),
+    );
+    let runner = RoleRunner::new(&cfg, move |_, _| fake.clone()).unwrap();
+    let err = create(
+        &env.store,
+        &runner,
+        opts(&env, Budget::For(Duration::hours(1))),
+        Utc::now(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("stopped"), "{err:#}");
+    let tasks = env.store.list_tasks().await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].state, TaskState::Stopped);
+}
