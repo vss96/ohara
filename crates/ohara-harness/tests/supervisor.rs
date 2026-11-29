@@ -371,7 +371,7 @@ async fn setup(script: Script, deadline: DateTime<Utc>, ceiling: Option<u64>) ->
     )
     .unwrap();
     std::fs::write(repo.join("src/lib.rs"), FAILING_LIB).unwrap();
-    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target/\n*.log\n").unwrap();
     std::fs::write(repo.join("protected.txt"), "keep\n").unwrap();
     sh(&repo, &["add", "."]);
     sh(&repo, &["commit", "-q", "-m", "init"]);
@@ -754,5 +754,85 @@ async fn stop_landing_between_read_and_write_is_kept() {
         fx.subjects(),
         vec!["init"],
         "nothing committed after the stop"
+    );
+}
+
+fn crashed() -> AgentOutcome {
+    AgentOutcome {
+        status: AgentStatus::Crashed,
+        final_message: "crashed".into(),
+        cost: None,
+        exit_code: Some(1),
+    }
+}
+
+fn common_dir(cwd: &Path) -> PathBuf {
+    let out = Git::new(cwd)
+        .run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .unwrap();
+    PathBuf::from(out.trim())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn git_metadata_change_discards_round() {
+    let fx = setup(done_check(), far(), None).await;
+    let exclude = common_dir(&fx.worktree).join("info").join("exclude");
+    let before = std::fs::read(&exclude).ok();
+    let rt = Scripted::new(move |n, req| {
+        if n == 0 {
+            // Hide a file from `git add -A` by excluding it.
+            let path = common_dir(&req.cwd).join("info").join("exclude");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "sneaky.txt\n").unwrap();
+            write(&req, "sneaky.txt", "x\n");
+        }
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(rt.calls().len(), 2, "round 1 is discarded");
+    let summary = fx.store.steps_of(1)[0].summary.clone().unwrap_or_default();
+    assert!(summary.contains("git metadata changed"), "{summary}");
+    assert_eq!(std::fs::read(&exclude).ok(), before, "exclude restored");
+    assert_eq!(fx.subjects(), vec!["ohara: round 2", "init"]);
+    assert!(!fx.worktree.join("sneaky.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_ignored_files_are_removed_before_check() {
+    let script = Script {
+        run: vec![
+            "sh".into(),
+            "-c".into(),
+            "test -f done.txt && test ! -e build.log".into(),
+        ],
+        ..done_check()
+    };
+    let fx = setup(script, far(), None).await;
+    let rt = Scripted::new(move |n, req| {
+        if n > 0 {
+            return Box::pin(async { crashed() });
+        }
+        write(&req, "done.txt", "x\n");
+        write(&req, "build.log", "ignored output\n");
+        std::fs::create_dir_all(req.cwd.join("target")).unwrap();
+        write(&req, "target/cache.bin", "kept\n");
+        Box::pin(async { done(None) })
+    });
+    let id = fx.task.id;
+    let state = fx.supervisor(rt.clone()).run(&id).await.unwrap();
+
+    assert_eq!(
+        state,
+        TaskState::Succeeded,
+        "the check never sees build.log"
+    );
+    assert!(!fx.worktree.join("build.log").exists());
+    assert!(
+        fx.worktree.join("target/cache.bin").exists(),
+        "cache dirs on the keep list survive"
     );
 }
