@@ -245,10 +245,7 @@ pub(crate) async fn draft_in(
     // A failed attempt may have dirtied the worktree or left a partial draft;
     // each fallback attempt starts from the clean pre-run state.
     let reset = || {
-        git.reset_hard(&head)?;
-        git.clean()?;
-        baseline.restore_meta()?;
-        baseline.remove_new_ignored(&git)?;
+        crate::supervisor::unwind(&git, Some(&baseline), &head)?;
         match std::fs::remove_file(&draft_path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -258,12 +255,17 @@ pub(crate) async fn draft_in(
     let ran = runner.run(Role::Contract, req, step, store, reset).await;
     // Undo anything the final attempt did to the worktree, even if it errored:
     // tracked and untracked changes, git metadata and new ignored files.
-    let dirty =
-        git.head()? != head || git.status_porcelain()?.trim() != "" || baseline.meta_changed()?;
-    git.reset_hard(&head)?;
-    git.clean()?;
+    // Same order as the supervisor: metadata first (a planted exclude or
+    // filter driver must not influence the cleanup), then new ignored files,
+    // then detect tracked/untracked changes, then reset.
+    let meta_dirty = baseline.meta_changed()?;
     baseline.restore_meta()?;
     let stray_ignored = !baseline.remove_new_ignored(&git)?.is_empty();
+    let dirty = meta_dirty
+        || git.head()? != head
+        || git.status_porcelain()?.trim() != ""
+        || !git.hidden_files()?.is_empty();
+    crate::supervisor::reset_to(&git, &head)?;
     let modified = dirty || stray_ignored;
     let (outcome, _) = ran?;
 
