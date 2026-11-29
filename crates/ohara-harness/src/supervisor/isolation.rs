@@ -122,6 +122,27 @@ mod tests {
     }
 
     #[test]
+    fn restore_does_not_write_through_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(dir.path());
+        git.run(&["init", "-q"]).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, "precious\n").unwrap();
+        let base = Baseline::take(&git).unwrap();
+        let exclude = dir.path().join(".git/info/exclude");
+        let original = std::fs::read(&exclude).unwrap();
+        std::fs::remove_file(&exclude).unwrap();
+        std::os::unix::fs::symlink(&victim, &exclude).unwrap();
+        assert!(base.meta_changed().unwrap());
+        base.restore_meta().unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious\n");
+        let meta = std::fs::symlink_metadata(&exclude).unwrap();
+        assert!(meta.file_type().is_file(), "the link is replaced");
+        assert_eq!(std::fs::read(&exclude).unwrap(), original);
+    }
+
+    #[test]
     fn missing_counts_as_empty() {
         assert!(same(&None, &Some(vec![])));
         assert!(!same(&None, &Some(b"x".to_vec())));

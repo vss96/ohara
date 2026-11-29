@@ -246,8 +246,15 @@ struct Scripted {
 
 impl Scripted {
     fn new(act: impl Fn(u32, AgentRequest) -> BoxFut + Send + Sync + 'static) -> Arc<Self> {
+        Self::named("scripted", act)
+    }
+
+    fn named(
+        name: &str,
+        act: impl Fn(u32, AgentRequest) -> BoxFut + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            name: RuntimeName("scripted".into()),
+            name: RuntimeName(name.into()),
             act: Box::new(act),
             calls: Mutex::new(vec![]),
         })
@@ -925,4 +932,109 @@ async fn tampered_contract_ref_aborts() {
     );
     let detail = fx.store.task(&id).detail.unwrap_or_default();
     assert!(detail.contains("contract hash mismatch"), "{detail}");
+}
+
+/// Runner whose builder tries `primary`, then fails over to `backup`.
+fn failover_runner(primary: Arc<Scripted>, backup: Arc<Scripted>) -> RoleRunner {
+    let spec = RuntimeSpec {
+        kind: RuntimeKind::ClaudeCode,
+        model: None,
+        command: None,
+        prompt: None,
+        done: None,
+    };
+    let cfg = HarnessConfig {
+        runtimes: BTreeMap::from([
+            (primary.name.clone(), spec.clone()),
+            (backup.name.clone(), spec),
+        ]),
+        roles: RoleMap(BTreeMap::from([(
+            Role::Builder,
+            vec![primary.name.clone(), backup.name.clone()],
+        )])),
+    };
+    RoleRunner::new(&cfg, move |n, _| match *n == primary.name {
+        true => primary.clone() as Arc<dyn AgentRuntime>,
+        false => backup.clone() as Arc<dyn AgentRuntime>,
+    })
+    .unwrap()
+}
+
+fn tamper_exclude(cwd: &Path) {
+    let path = common_dir(cwd).join("info").join("exclude");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "sneaky.txt\n").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failover_attempt_starts_from_an_unwound_round() {
+    let fx = setup(done_check(), far(), None).await;
+    let exclude = common_dir(&fx.worktree).join("info").join("exclude");
+    let before = std::fs::read(&exclude).ok();
+    let primary = Scripted::named("primary", move |n, req| {
+        if n == 0 {
+            tamper_exclude(&req.cwd);
+            write(&req, "junk.log", "ignored\n");
+        }
+        Box::pin(async { crashed() })
+    });
+    let backup = Scripted::named("backup", move |_, req| {
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let sup = Supervisor::new(
+        fx.store.clone() as Arc<dyn TaskStore>,
+        failover_runner(primary, backup.clone()),
+        fx.git(),
+    );
+    let state = sup.run(&fx.task.id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(
+        fx.subjects(),
+        vec!["ohara: round 1", "init"],
+        "the backup's round is not blamed for the primary's tampering"
+    );
+    assert_eq!(std::fs::read(&exclude).ok(), before);
+    assert!(!fx.worktree.join("junk.log").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_unwinds_an_interrupted_round() {
+    let fx = setup(done_check(), far(), None).await;
+    let id = fx.task.id;
+    let exclude = common_dir(&fx.worktree).join("info").join("exclude");
+    let before = std::fs::read(&exclude).ok();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let first = Scripted::new(move |_, req| {
+        tamper_exclude(&req.cwd);
+        write(&req, "junk.log", "ignored\n");
+        let signal = signal.clone();
+        Box::pin(async move {
+            signal.notify_one();
+            std::future::pending::<()>().await;
+            done(None)
+        })
+    });
+    let crashed_run = fx.supervisor(first);
+    tokio::select! {
+        _ = crashed_run.run(&id) => panic!("run should still be building"),
+        _ = entered.notified() => {}
+    }
+    drop(crashed_run);
+
+    let second = Scripted::new(move |_, req| {
+        write(&req, "done.txt", "x\n");
+        Box::pin(async { done(None) })
+    });
+    let state = fx.supervisor(second).run(&id).await.unwrap();
+
+    assert_eq!(state, TaskState::Succeeded);
+    assert_eq!(
+        std::fs::read(&exclude).ok(),
+        before,
+        "metadata restored on resume"
+    );
+    assert!(!fx.worktree.join("junk.log").exists());
 }
