@@ -231,11 +231,19 @@ pub(crate) async fn draft_in(
         transcript: req.transcript.clone(),
         summary: None,
     };
-    // The agent only writes to the scratch dir, so a failover needs no reset.
-    let ran = runner
-        .run(Role::Contract, req, step, store, || Ok(()))
-        .await;
-    // Undo anything the agent did to the worktree, even if the run errored.
+    // A failed attempt may have dirtied the worktree or left a partial draft;
+    // each fallback attempt starts from the clean pre-run state.
+    let reset = || {
+        git.reset_hard(&head)?;
+        git.clean()?;
+        match std::fs::remove_file(&draft_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::Io(e)),
+        }
+    };
+    let ran = runner.run(Role::Contract, req, step, store, reset).await;
+    // Undo anything the final attempt did to the worktree, even if it errored.
     let modified = git.head()? != head || git.status_porcelain()?.trim() != "";
     if modified {
         git.reset_hard(&head)?;
@@ -661,5 +669,87 @@ scale_max = 10
     fn render_does_not_rescan_substituted_text() {
         let out = render("a {{x}} b {{y}} {{z}}", &[("x", "{{y}}"), ("y", "Y")]);
         assert_eq!(out, "a {{y}} b Y {{z}}");
+    }
+
+    #[tokio::test]
+    async fn failover_attempt_starts_clean_and_keeps_fallback_draft() {
+        let cwd = repo(&[("Cargo.toml", "")]);
+        let task_dir = tempfile::tempdir().unwrap();
+        let (a, b) = (RuntimeName("a".into()), RuntimeName("b".into()));
+        let spec = || RuntimeSpec {
+            kind: RuntimeKind::Fake,
+            model: None,
+            command: None,
+            prompt: None,
+            done: None,
+        };
+        let cfg = HarnessConfig {
+            runtimes: BTreeMap::from([(a.clone(), spec()), (b.clone(), spec())]),
+            roles: RoleMap(BTreeMap::from([(
+                Role::Contract,
+                vec![a.clone(), b.clone()],
+            )])),
+        };
+        let outcome = |status| AgentOutcome {
+            status,
+            final_message: String::new(),
+            cost: None,
+            exit_code: None,
+        };
+        let draft_path = |req: &AgentRequest| {
+            let marker = "exactly this file, and nowhere else:";
+            req.prompt
+                .split_once(marker)
+                .map(|(_, rest)| rest.trim().lines().next().unwrap_or("").trim().to_string())
+                .unwrap()
+        };
+        let primary = Arc::new(
+            FakeRuntime::new(a.clone(), vec![outcome(AgentStatus::RateLimited)]).with_edit(
+                move |req| {
+                    std::fs::write(req.cwd.join("stray.txt"), "x").unwrap();
+                    std::fs::write(draft_path(req), "partial {").unwrap();
+                },
+            ),
+        );
+        let seen_clean = Arc::new(Mutex::new(None));
+        let seen = seen_clean.clone();
+        let secondary = Arc::new(
+            FakeRuntime::new(b.clone(), vec![outcome(AgentStatus::Completed)]).with_edit(
+                move |req| {
+                    let dirty = req.cwd.join("stray.txt").exists();
+                    let path = draft_path(req);
+                    *seen.lock().unwrap() = Some((dirty, std::path::Path::new(&path).exists()));
+                    std::fs::write(path, VALID).unwrap();
+                },
+            ),
+        );
+        let runner = RoleRunner::new(
+            &cfg,
+            move |name, _| -> Arc<dyn crate::agent::AgentRuntime> {
+                if *name == RuntimeName("a".into()) {
+                    primary.clone()
+                } else {
+                    secondary.clone()
+                }
+            },
+        )
+        .unwrap();
+        let store = MemStore::default();
+        let c = draft(
+            &runner,
+            &store,
+            &bug_workflow(),
+            cwd.path(),
+            task_dir.path(),
+        )
+        .await;
+
+        assert_eq!(*seen_clean.lock().unwrap(), Some((false, false)));
+        assert_eq!(
+            c.scripts[0].name, "py",
+            "fallback's draft, not the template"
+        );
+        assert!(!cwd.path().join("stray.txt").exists());
+        assert!(store.updated.lock().unwrap().is_empty());
     }
 }

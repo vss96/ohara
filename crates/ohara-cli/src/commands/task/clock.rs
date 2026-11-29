@@ -29,13 +29,15 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
             .with_context(|| format!("invalid duration {s:?}: expected e.g. 90m, 2h, 1h30m"))?;
         digits.clear();
         let unit = match ch {
-            's' => Duration::seconds(n),
-            'm' => Duration::minutes(n),
-            'h' => Duration::hours(n),
-            'd' => Duration::days(n),
+            's' => Duration::try_seconds(n),
+            'm' => Duration::try_minutes(n),
+            'h' => Duration::try_hours(n),
+            'd' => Duration::try_days(n),
             other => bail!("invalid duration {s:?}: unknown unit {other:?}"),
         };
-        total += unit;
+        total = unit
+            .and_then(|u| total.checked_add(&u))
+            .with_context(|| format!("invalid duration {s:?}: too large"))?;
         any = true;
     }
     if !digits.is_empty() || !any {
@@ -105,6 +107,18 @@ mod tests {
         for bad in ["", "h", "5", "0m", "1x", "1h5"] {
             assert!(parse_duration(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn huge_duration_is_an_error_not_a_panic() {
+        for huge in [
+            "999999999999d",
+            "99999999999999999999s",
+            "9223372036854775807h",
+        ] {
+            assert!(parse_duration(huge).is_err(), "{huge}");
+        }
+        assert!(parse_duration("9223372036854775807d1d").is_err());
     }
 
     #[test]

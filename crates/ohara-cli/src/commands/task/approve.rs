@@ -131,6 +131,14 @@ fn freeze_or_recover(
     )))
 }
 
+/// The tighter of two optional ceilings; either alone when the other is unset.
+fn tighter_ceiling(a: Option<CostCents>, b: Option<CostCents>) -> Option<CostCents> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(CostCents(x.0.min(y.0))),
+        (x, y) => x.or(y),
+    }
+}
+
 /// Approve `id`: apply the final deadline, freeze the contract, store its
 /// hash and move the task to `Running` (heartbeat starts at `now`).
 ///
@@ -200,11 +208,10 @@ pub async fn approve(
     let frozen =
         blocking(move || freeze_or_recover(&Git::new(&worktree), &task_id, &contract)).await?;
 
-    let from_contract = frozen.budget.cost_ceiling_cents.map(CostCents);
-    let cost_ceiling = match (task.cost_ceiling, from_contract) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
+    let cost_ceiling = tighter_ceiling(
+        task.cost_ceiling,
+        frozen.budget.cost_ceiling_cents.map(CostCents),
+    );
     // One guarded write: it applies only while the task still awaits
     // approval, so a `stop` during `$EDITOR` or the freeze is never reverted.
     let running = TaskRecord {

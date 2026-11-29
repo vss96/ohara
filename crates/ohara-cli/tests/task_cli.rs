@@ -790,26 +790,46 @@ async fn approve_takes_the_tighter_cost_ceiling_from_the_contract() {
     let _g = env_lock().lock().await;
     let env = setup(true).await;
     let now = Utc::now();
-    let t = create(
-        &env.store,
-        &env.runner,
-        opts(&env, Budget::For(Duration::hours(1))),
-        now,
-    )
-    .await
-    .unwrap();
-    let mut editor = |path: &Path| -> anyhow::Result<()> {
-        let mut c = ohara_harness::contract::Contract::parse(&std::fs::read_to_string(path)?)?;
-        c.budget.cost_ceiling_cents = Some(250);
-        std::fs::write(path, c.to_toml())?;
-        Ok(())
-    };
-    let run = approve(&env.store, &t.id, now, Some(&mut editor))
+    for (record, contract, want) in [
+        (None, 700, 700),
+        (Some(300), 700, 300),
+        (Some(900), 700, 700),
+    ] {
+        let t = create(
+            &env.store,
+            &env.runner,
+            opts(&env, Budget::For(Duration::hours(1))),
+            now,
+        )
         .await
         .unwrap();
-    assert_eq!(run.cost_ceiling, Some(CostCents(250)));
-    let stored = env.store.get_task(&t.id).await.unwrap().unwrap();
-    assert_eq!(stored.cost_ceiling, Some(CostCents(250)));
+        let stored = TaskRecord {
+            cost_ceiling: record.map(ohara_core::task::CostCents),
+            ..t.clone()
+        };
+        env.store.update_task(&stored).await.unwrap();
+        let pending = ohara_core::paths::ohara_home()
+            .unwrap()
+            .join("tasks")
+            .join(t.id.to_string())
+            .join("contract.pending.toml");
+        let original = std::fs::read_to_string(&pending).unwrap();
+        let mut editor = |p: &Path| -> anyhow::Result<()> {
+            let body = original.replace(
+                "[budget]\n",
+                &format!("[budget]\ncost_ceiling_cents = {contract}\n"),
+            );
+            std::fs::write(p, body)?;
+            Ok(())
+        };
+        let run = approve(&env.store, &t.id, now, Some(&mut editor))
+            .await
+            .unwrap();
+        let ceiling = run.cost_ceiling.map(|c| c.0);
+        assert_eq!(ceiling, Some(want), "record {record:?} contract {contract}");
+        let reread = env.store.get_task(&t.id).await.unwrap().unwrap();
+        assert_eq!(reread.cost_ceiling.map(|c| c.0), Some(want));
+    }
 }
 
 /// `ohara task stop` for the only task in `state`, run from sync code
