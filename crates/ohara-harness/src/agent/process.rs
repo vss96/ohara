@@ -172,6 +172,11 @@ pub async fn run_streaming_env(
             exited = child.wait() => {
                 match exited {
                     Ok(st) => {
+                        // The leader is gone but workers it forked may not
+                        // be; they could keep touching the worktree after
+                        // cleanup. A live member keeps the group id from
+                        // being reused, so this cannot hit another process.
+                        kill_group(pid).await;
                         // Reaped: the pid (and group id) may be reused now.
                         group.disarm();
                         status = Some(st);
