@@ -10,6 +10,7 @@
 
 mod clock;
 mod deliver;
+mod git_config;
 pub(crate) mod isolation;
 mod phases;
 mod prompt;
